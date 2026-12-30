@@ -12,10 +12,13 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          'vendor-react': ['react', 'react-dom'],
-          'vendor-antd': ['antd', '@ant-design/icons'],
-          'vendor-axios': ['axios'],
+        // Keep lazy views' dependencies out of the initial bundle.
+        manualChunks(id) {
+          if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'vendor-react'
+          if (id.includes('/node_modules/axios/')) return 'vendor-axios'
+          if (/node_modules\/(antd\/es\/table|rc-table)\//.test(id)) return 'vendor-table'
+          if (/node_modules\/(antd\/es\/select|rc-select)\//.test(id)) return 'vendor-select'
+          if (/node_modules\/(antd\/es\/image|rc-image)\//.test(id)) return 'vendor-image'
         },
       },
     },

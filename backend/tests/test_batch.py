@@ -386,7 +386,7 @@ def test_delete_low_versions_success(client, sess):
     _make_version(sess, "BC1", "main", ctime, version_label="v2", is_latest=False)
 
     # Another version exists, so total_versions=2 > 1 and count=1 < threshold=3
-    # Insert one more version record to make total_versions=2
+    _make_image(sess, "BC1", "main", "2024-07-01T00:00:00")
     _make_version(sess, "BC1", "main", "2024-07-01T00:00:00",
                   version_label="v1", is_latest=True)
 
@@ -506,3 +506,17 @@ def test_delete_low_versions_validation_errors(client):
         'detail_threshold': 0,
     })
     assert resp.status_code == 400
+
+
+def test_low_version_stale_latest_cannot_protect_last_live_image(client, sess):
+    _make_root(sess)
+    old, new = '2024-01-01T00:00:00', '2024-02-01T00:00:00'
+    _make_image(sess, 'BC1', 'main', old)
+    _make_version(sess, 'BC1', 'main', old, version_label='v1')
+    _make_version(sess, 'BC1', 'main', new, version_label='v2', is_latest=True)
+    response = client.post('/api/batch/delete-low-versions', json={
+        'items': [{'barcode': 'BC1', 'image_type': 'main', 'folder_ctime': old}],
+        'main_threshold': 3,
+    })
+    assert response.status_code == 409
+    assert sess.query(Image).one().folder_ctime == old

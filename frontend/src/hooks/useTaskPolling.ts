@@ -22,14 +22,8 @@ export interface UseTaskPollingReturn {
 }
 
 export function useTaskPolling(options: UseTaskPollingOptions = {}): UseTaskPollingReturn {
-  const {
-    onComplete,
-    onError,
-    successMessage,
-    errorMessage,
-    pollInterval = 2000,
-    maxNetworkRetries = 5,
-  } = options;
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
 
   const [taskId, setTaskId] = useState<number | null>(null);
   const [taskStatus, setTaskStatus] = useState<string>('');
@@ -51,9 +45,11 @@ export function useTaskPolling(options: UseTaskPollingOptions = {}): UseTaskPoll
 
   const poll = useCallback((id: number, generation: number) => {
     if (generation !== generationRef.current) return;
+    const { pollInterval = 2000, maxNetworkRetries = 5 } = optionsRef.current;
     setPolling(true);
     taskApi.getTask(id).then(task => {
       if (generation !== generationRef.current) return;
+      const { onComplete, onError, successMessage, errorMessage } = optionsRef.current;
       networkFailRef.current = 0;
       setTaskStatus(task.status);
       setCurrentTask(task);
@@ -106,7 +102,7 @@ export function useTaskPolling(options: UseTaskPollingOptions = {}): UseTaskPoll
       // Transient network error — retry without stopping
       pollTimerRef.current = setTimeout(() => poll(id, generation), pollInterval);
     });
-  }, [pollInterval, successMessage, errorMessage, onComplete, onError, maxNetworkRetries]);
+  }, []);
 
   const startPolling = useCallback((id: number) => {
     // Bump generation so any previous in-flight poll is ignored
@@ -118,6 +114,8 @@ export function useTaskPolling(options: UseTaskPollingOptions = {}): UseTaskPoll
     }
     networkFailRef.current = 0;
     setTaskId(id);
+    setCurrentTask(null);
+    setTaskStatus('');
     poll(id, generation);
   }, [poll]);
 

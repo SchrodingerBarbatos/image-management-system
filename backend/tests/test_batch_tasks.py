@@ -119,6 +119,26 @@ def _make_version(sess, barcode, image_type, folder_ctime,
     return v
 
 
+def test_duplicate_version_progress_after_hash_backfill(client, sess, tmp_path, monkeypatch):
+    """Hash writes must not block the separate task progress connection."""
+    _make_root(sess, path=str(tmp_path))
+    barcode = '4006381333931'
+    for day in (1, 2):
+        ctime = f'2026-01-{day:02d}T00:00:00'
+        _make_version(sess, barcode, 'main', ctime, version_label=f'v{day}', is_latest=day == 2)
+        for index in range(day):
+            path = tmp_path / f'{day}-{index}.jpg'
+            path.write_bytes(b'fixture')
+            _make_image(sess, barcode, 'main', ctime, filename=path.name, file_path=str(path))
+    monkeypatch.setattr('thumbnail.generate_thumbnail', lambda *_: (None, 'abc', 'a' * 16))
+    response = client.post('/api/batch/duplicate-version-scan/tasks', json={})
+    assert response.status_code == 201
+    task = _wait_for_task(client, response.get_json()['id'])
+    assert task['status'] == 'done' and task['result_count'] == 0
+    sess.expire_all()
+    assert sess.query(Image).filter_by(phash='a' * 16).count() == 3
+
+
 def _wait_for_task(client, task_id, timeout=10):
     """Poll task status until done/error or timeout."""
     start = time.time()
@@ -237,7 +257,8 @@ def test_low_version_scan_results(client, sess):
     resp = client.get(f'/api/batch/low-version-scan/tasks/{task_id}/results?page=1&page_size=100')
     assert resp.status_code == 200
     data = resp.get_json()
-    assert data['total'] >= 1
+    assert data['total'] == 1
+    assert data['items'][0]['status_tag'] == 'keep_only'
 
 
 # ===================================================================
@@ -485,6 +506,7 @@ def test_batch_delete_low_versions_commits_indexes_and_continues(
             version_label="v2",
             is_latest=True,
         )
+        _make_image(sess, barcode, "main", new_ctime)
         path = tmp_path / barcode / "1.jpg"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(barcode.encode())
@@ -1485,3 +1507,108 @@ def test_download_detail_returns_404_for_no_barcode_data(client, sess):
         if t:
             sess.delete(t)
             sess.commit()
+
+
+def test_duplicate_versions_paged_cleanup_preserves_keepers(client, sess):
+    _make_root(sess)
+    scan = BatchTask(task_type='duplicate_version_scan', status='done')
+    sess.add(scan)
+    sess.commit()
+    task_id = scan.id
+    for gid in (1, 4, 9):
+        for day in (1, 2):
+            ctime = f'2024-01-0{day}T00:00:00'
+            role = 'keep' if day == 1 else 'clean'
+            status = 'deleted' if gid == 9 and day == 2 else 'pending'
+            sess.add(DuplicateVersionScanResult(
+                task_id=task_id, group_id=gid, barcode=str(gid), image_type='main',
+                folder_ctime=ctime, role=role, delete_status=status, image_count=1,
+            ))
+            if status == 'pending':
+                _make_image(sess, str(gid), 'main', ctime)
+    sess.commit()
+    base = f'/api/batch/duplicate-version-scan/tasks/{task_id}'
+    endpoint = '/api/batch/delete-duplicate-versions/tasks'
+    assert client.get(base + '/results?page_size=0').status_code == 400
+    page = client.get(base + '/results?page=2&page_size=1').get_json()
+    assert page['page'] == 2 and page['total_pages'] == page['total'] == 3
+    assert [g['group_id'] for g in page['groups']] == [4]
+    assert len(page['groups'][0]['members']) == 2
+    summary = page['summary']
+    assert summary['total_pending'] == 2 and summary['total_deleted'] == 1
+    assert summary['total_clean'] == 3 and summary['total_keep'] == 3
+    payload = {'all_clean': True, 'scan_task_id': task_id, 'snapshot': summary['snapshot']}
+    assert client.post(endpoint, json={**payload, 'result_ids': [1]}).status_code == 400
+    assert client.post(endpoint, json={**payload, 'scan_task_id': True}).status_code == 400
+    keep = {'group_id': 9, 'folder_ctime': '2024-01-02T00:00:00'}
+    assert client.post(base + '/change-keep', json=keep).status_code == 409
+    keep['group_id'] = 4
+    assert client.post(base + '/change-keep', json=keep).status_code == 200
+    assert client.post(endpoint, json=payload).status_code == 409
+    payload['snapshot'] = client.get(base + '/results').get_json()['summary']['snapshot']
+    response = client.post(endpoint, json=payload)
+    assert response.status_code == 201
+    task = _wait_for_task(client, response.get_json()['id'])
+    assert task['status'] == 'done' and task['result_count'] == 2
+    sess.expire_all()
+    assert sorted((i.barcode, i.folder_ctime[:10]) for i in sess.query(Image)) == [
+        ('1', '2024-01-01'), ('4', '2024-01-02'), ('9', '2024-01-01')]
+    assert client.get(base + '/results').get_json()['summary']['total_pending'] == 0
+
+
+@pytest.mark.parametrize('ids', [[True], [0], ['1'], '1', [2**64]])
+def test_batch_delete_image_ids_rejected_before_queuing(client, ids):
+    assert client.post('/api/images/batch-delete-task', json={'ids': ids}).status_code == 400
+
+
+@pytest.mark.parametrize('low', [False, True])
+def test_delete_scan_selection_validates_and_updates_history(client, sess, low):
+    from models import DuplicateScanResult, LowVersionScanResult
+    _make_root(sess)
+    old, new = '2024-01-01T00:00:00', '2024-02-01T00:00:00'
+    scan = BatchTask(task_type='low_version_scan' if low else 'duplicate_scan', status='done',
+                     params_json='{"main_threshold": 3, "main_enabled": true}')
+    sess.add(scan)
+    sess.commit()
+    tid = scan.id
+    model = LowVersionScanResult if low else DuplicateScanResult
+    _make_version(sess, 'BC', 'main', new, is_latest=True,
+                  duplicate_mtimes='[]' if low else json.dumps([old]))
+    if low:
+        _make_version(sess, 'BC', 'main', old)
+    ids = []
+    for ctime in (old, new):
+        _make_image(sess, 'BC', 'main', ctime)
+        if low or ctime == old:
+            record = model(task_id=tid, barcode='BC', image_type='main', folder_ctime=ctime,
+                           **({'status_tag': 'will_delete'} if low else {}))
+            sess.add(record)
+            sess.commit()
+            ids.append(record.id)
+    kind = 'low-version' if low else 'duplicate'
+    base = f'/api/batch/{kind}-scan/tasks/{tid}/results'
+    endpoint = f'/api/batch/delete-{kind}s/tasks'
+    assert client.get(base + '?ids_only=true').get_json()['ids'] == ids
+    assert client.post(endpoint, json={'scan_task_id': tid, 'result_ids': ids + [999]}).status_code == 400
+    result = client.post(endpoint, json={'scan_task_id': tid, 'result_ids': ids})
+    assert result.status_code == 201
+    task = _wait_for_task(client, result.get_json()['id'])
+    assert task['result_count'] == 1
+    sess.expire_all()
+    assert sess.query(Image).one().folder_ctime == new
+    assert client.get(base + '?ids_only=true').get_json()['ids'] == []
+    rows = client.get(base).get_json()['items']
+    assert rows[0]['delete_status'] == 'deleted'
+    if low:
+        assert rows[1]['delete_status'] == 'skipped'
+    assert client.post(endpoint, json={'scan_task_id': tid, 'result_ids': ids}).status_code == 409
+
+
+def test_batch_image_delete_deduplicates_and_chunks(client, sess):
+    _make_root(sess)
+    img = _make_image(sess, 'BC', 'main', '2024-01-01T00:00:00')
+    ids = list(range(2, 1102)) + [img.id, img.id]
+    result = client.post('/api/images/batch-delete-task', json={'ids': ids})
+    task = _wait_for_task(client, result.get_json()['id'])
+    assert task['status'] == 'done' and task['total'] == 1101 and task['result_count'] == 1
+    assert sess.query(Image).count() == 0

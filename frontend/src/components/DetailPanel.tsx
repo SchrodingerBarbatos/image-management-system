@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
-  Checkbox, Image, Spin, Button, Modal, Select, App, Popover,
+  Image, Button, Modal, App,
 } from 'antd';
 import {
-  DeleteOutlined, EyeOutlined, InfoCircleOutlined, PictureOutlined,
+  DeleteOutlined, PictureOutlined,
 } from '@ant-design/icons';
 import {
   ImageRec, ImageVersion, imageApi, barcodeApi, barcodeSettingApi, taskApi,
@@ -20,12 +20,13 @@ const PLACEHOLDER_SVG =
       '</svg>',
   );
 
-const THUMBNAIL_PAGE_SIZE = 100;
-const IMAGE_PAGE_SIZE = 200;
+const IMAGE_PAGE_SIZE = 48;
+type Kind = 'main' | 'detail';
 const DUP_MTIME_COLLAPSE = 20;
 
 interface Props {
   barcode: string | null;
+  refreshRevision: number;
   selectedMainIds: Set<number>;
   selectedDetailIds: Set<number>;
   onMainSelectionChange: (ids: Set<number>) => void;
@@ -33,8 +34,98 @@ interface Props {
   onDeleted: () => void;
 }
 
+interface ThumbCardProps {
+  img: ImageRec;
+  eager: boolean;
+  selected: boolean;
+  onToggle: (id: number, type: 'main' | 'detail') => void;
+  onDelete: (img: ImageRec) => void;
+  onInfo: (img: ImageRec) => void;
+  onPreview: (img: ImageRec) => void;
+}
+
+const touchControls = typeof window !== 'undefined' && window.matchMedia('(any-pointer: coarse)').matches;
+
+const ThumbCard = React.memo(({ img, eager, selected, onToggle, onDelete, onInfo, onPreview }: ThumbCardProps) => {
+  const [showTools, setShowTools] = useState(touchControls);
+  const reveal = showTools ? undefined : () => setShowTools(true);
+  const image = useRef<HTMLImageElement>(null);
+  // Slots survive a change of barcode. Clear any lazily assigned source before
+  // paint so an old thumbnail can never be shown with a new action target.
+  React.useLayoutEffect(() => {
+    const node = image.current!;
+    if (node.getAttribute('src') === node.dataset.thumbnail) return;
+    node.style.visibility = 'hidden';
+    node.removeAttribute('src');
+    if (eager) node.src = node.dataset.thumbnail!;
+  }, [img.id, eager]);
+  return (
+    <div className={`thumb${selected ? ' selected' : ''}`} onPointerEnter={reveal} onFocus={reveal}>
+      <button className="thumb-preview" aria-label={`预览 ${img.filename}`} onClick={() => onPreview(img)}>
+        <img ref={image} decoding="async" data-thumbnail={imageApi.thumbnailUrl(img.id)} alt=""
+          onLoad={event => {
+            const node = event.currentTarget;
+            if (node.complete && node.naturalWidth) node.style.visibility = '';
+          }}
+          onError={event => {
+            const node = event.currentTarget;
+            if (node.getAttribute('src') === node.dataset.thumbnail && node.complete && !node.naturalWidth) {
+              node.src = PLACEHOLDER_SVG;
+            }
+          }} />
+      </button>
+      <input
+        type="checkbox"
+        aria-label={`选择 ${img.filename}`}
+        className="thumb-check"
+        checked={selected}
+        onChange={() => onToggle(img.id, img.image_type as Kind)}
+      />
+      {showTools && <div className="thumb-tools">
+        <button className="thumb-tool-btn" onClick={() => onInfo(img)} title="详情">
+          <svg width="1em" height="1em" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="7"/><path d="M8 4v1.5M8 7v5" strokeWidth="2"/></svg>
+        </button>
+        <button
+          className="thumb-tool-btn danger"
+          onClick={(event) => { event.stopPropagation(); onDelete(img); }}
+          title="删除"
+        >
+          <svg width="1em" height="1em" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="M1 4h14M6 2h4M3 4l1 10h8l1-10M6 6v6m4-6v6"/></svg>
+        </button>
+      </div>}
+    </div>
+  );
+});
+
+type PreviewHandle = { open: (img: ImageRec) => void };
+const ImagePreview = React.memo(React.forwardRef<PreviewHandle, { main: ImageRec[]; detail: ImageRec[] }>(
+  ({ main, detail }, ref) => {
+    const [preview, setPreview] = useState<ImageRec | null>(null);
+    const [visible, setVisible] = useState(false);
+    React.useImperativeHandle(ref, () => ({
+      open: img => { setPreview(img); setVisible(true); },
+    }), []);
+    const group = preview?.image_type === 'main' ? main : detail;
+    const urls = useMemo(() => preview ? group.map(img => imageApi.fileUrl(img.id)) : [],
+      [group, !!preview]);
+    if (!preview) return null;
+    const current = group.findIndex(img => img.id === preview.id);
+    if (current < 0) return null;
+    return (
+      <Image.PreviewGroup items={urls}
+        preview={{
+          visible, current,
+          transitionName: '', maskTransitionName: '',
+          onChange: index => setPreview(group[index]),
+          onVisibleChange: setVisible,
+        }}
+      />
+    );
+  },
+));
+
 const DetailPanel: React.FC<Props> = ({
-  barcode,
+  barcode, refreshRevision,
   selectedMainIds,
   selectedDetailIds,
   onMainSelectionChange,
@@ -46,14 +137,66 @@ const DetailPanel: React.FC<Props> = ({
   const [mainLoadingMore, setMainLoadingMore] = useState(false);
   const [detailLoadingMore, setDetailLoadingMore] = useState(false);
   const [images, setImages] = useState<ImageRec[]>([]);
+  const [displayedBarcode, setDisplayedBarcode] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const switching = barcode !== displayedBarcode;
+  const scroller = useRef<HTMLDivElement>(null);
+  // The cover intercepts pointer input. Apply inert before keyboard navigation
+  // only: toggling it on every click invalidates style for the entire grid.
+  React.useLayoutEffect(() => {
+    const node = scroller.current;
+    if (!node) return;
+    if (!switching) {
+      node.scrollTop = 0;
+      return;
+    }
+    const guardFocus = () => { node.inert = true; };
+    const guardTab = (event: KeyboardEvent) => {
+      if (event.key === 'Tab') guardFocus();
+    };
+    if (node.contains(document.activeElement)) guardFocus();
+    node.addEventListener('focusin', guardFocus);
+    document.addEventListener('keydown', guardTab, true);
+    return () => {
+      node.removeEventListener('focusin', guardFocus);
+      document.removeEventListener('keydown', guardTab, true);
+      if (node.inert) node.inert = false;
+    };
+  }, [switching, displayedBarcode]);
+  // Limit speculative requests to the next row inside this scroll panel.
+  useEffect(() => {
+    const root = scroller.current;
+    if (!root || !images.length || switching) return;
+    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const img = entry.target as HTMLImageElement;
+        if (img.isConnected && !img.hasAttribute('src')) img.src = img.dataset.thumbnail!;
+        observer?.unobserve(img);
+      }
+    }, { root, rootMargin: '120px 0px' });
+    // Let the first row finish before loading more rows for a transient selection.
+    const timer = window.setTimeout(() => {
+      root.querySelectorAll<HTMLImageElement>('img[data-thumbnail]:not([src])').forEach(img => {
+        if (observer) observer.observe(img);
+        else img.src = img.dataset.thumbnail!;
+      });
+    }, 16);
+    return () => {
+      window.clearTimeout(timer);
+      observer?.disconnect();
+    };
+  }, [images, switching]);
   const [versions, setVersions] = useState<ImageVersion[]>([]);
   const [deleteTarget, setDeleteTarget] = useState<ImageRec | null>(null);
   const [versionDeleteTarget, setVersionDeleteTarget] = useState<ImageVersion | null>(null);
   const [dupDeleteTarget, setDupDeleteTarget] = useState<{
     barcode: string; folderCtime: string; imageType: string;
   } | null>(null);
-  const [mainShowCount, setMainShowCount] = useState(THUMBNAIL_PAGE_SIZE);
-  const [detailShowCount, setDetailShowCount] = useState(THUMBNAIL_PAGE_SIZE);
+  const [infoTarget, setInfoTarget] = useState<ImageRec | null>(null);
+  const previewRef = useRef<PreviewHandle>(null);
+  const openPreview = useCallback((img: ImageRec) => previewRef.current?.open(img), []);
+  const [selecting, setSelecting] = useState<Kind | null>(null);
   const [collapsedDupVersions, setCollapsedDupVersions] = useState<Set<number>>(new Set());
 
   // Per-type server-side pagination
@@ -70,87 +213,81 @@ const DetailPanel: React.FC<Props> = ({
   const barcodeRef = useRef(barcode);
   barcodeRef.current = barcode;
   const deletingRef = useRef(false);
-  const mainLoadingMoreRef = useRef(false);
-  const detailLoadingMoreRef = useRef(false);
+  const detailRequest = useRef<AbortController>();
+  const selectRequest = useRef(0);
+  const zoneRequest = useRef({ main: 0, detail: 0 });
+  const versionRef = useRef({ main: mainVersion, detail: detailVersion });
+  versionRef.current = { main: mainVersion, detail: detailVersion };
+  const selectionRef = useRef({ main: selectedMainIds, detail: selectedDetailIds });
+  const selectionCallbacksRef = useRef({ onMainSelectionChange, onDetailSelectionChange });
+  selectionRef.current = { main: selectedMainIds, detail: selectedDetailIds };
+  selectionCallbacksRef.current = { onMainSelectionChange, onDetailSelectionChange };
 
-  const loadBarcodeImages = useCallback(async (options?: { resetSelection?: boolean }) => {
-    if (!barcode) return;
+  const loadBarcodeImages = useCallback(async (reset = false) => {
+    if (!barcode || barcodeRef.current !== barcode) return;
+    detailRequest.current?.abort();
+    const controller = new AbortController();
+    detailRequest.current = controller;
+    zoneRequest.current.main++;
+    zoneRequest.current.detail++;
+    setMainLoadingMore(false);
+    setDetailLoadingMore(false);
+    selectRequest.current++;
+    setSelecting(null);
+    setFailed(false);
     setLoading(true);
     try {
-      const [mainRes, detailRes, settings] = await Promise.all([
-        imageApi.list({ barcode_exact: barcode, image_type: 'main', page: 1, page_size: IMAGE_PAGE_SIZE, sort: 'sequence', order: 'asc' }),
-        imageApi.list({ barcode_exact: barcode, image_type: 'detail', page: 1, page_size: IMAGE_PAGE_SIZE, sort: 'sequence', order: 'asc' }),
-        barcodeSettingApi.get(barcode),
-      ]);
-      if (barcodeRef.current !== barcode) return;
-      // Merge and dedup by id
-      const idSet = new Set<number>();
-      const merged: ImageRec[] = [];
-      for (const img of [...mainRes.items, ...detailRes.items]) {
-        if (!idSet.has(img.id)) {
-          idSet.add(img.id);
-          merged.push(img);
-        }
-      }
-      setImages(merged);
-      setMainImageTotal(mainRes.total);
-      setDetailImageTotal(detailRes.total);
+      const data = await barcodeApi.detail(barcode, IMAGE_PAGE_SIZE, reset ? {} : versionRef.current, controller.signal);
+      if (controller.signal.aborted || barcodeRef.current !== barcode) return;
+      setDisplayedBarcode(barcode);
+      setImages([...data.main.items, ...data.detail.items]);
+      setVersions(data.versions);
+      setMainImageTotal(data.main.total);
+      setDetailImageTotal(data.detail.total);
       setMainImagePage(1);
       setDetailImagePage(1);
-      setDefaultMainVersion(settings.default_main_ctime || '');
-      setDefaultDetailVersion(settings.default_detail_ctime || '');
-      if (merged.length > 0) {
-        // GET /images/:id returns version history for the image's entire barcode, not just the single image
-        const detail = await imageApi.get(merged[0].id);
-        if (barcodeRef.current !== barcode) return;
-        setVersions(detail.versions);
-        const resolveVersion = (
-          imageType: 'main' | 'detail',
-          preferred: string,
-        ) => {
-          const candidates = detail.versions.filter((v) => v.image_type === imageType);
-          const preferredExists = preferred && candidates.some((v) => v.folder_ctime === preferred);
-          if (preferredExists) return preferred;
-          return candidates.find((v) => v.is_latest)?.folder_ctime || '';
-        };
-        if (options?.resetSelection) {
-          setMainVersion(resolveVersion('main', settings.default_main_ctime || ''));
-          setDetailVersion(resolveVersion('detail', settings.default_detail_ctime || ''));
-        } else {
-          setMainVersion((prev) => resolveVersion('main', prev || settings.default_main_ctime || ''));
-          setDetailVersion((prev) => resolveVersion('detail', prev || settings.default_detail_ctime || ''));
-        }
-      } else {
-        setVersions([]);
-        setMainVersion('');
-        setDetailVersion('');
-      }
+      setMainVersion(data.main.version);
+      setDetailVersion(data.detail.version);
+      setDefaultMainVersion(data.main.default_version);
+      setDefaultDetailVersion(data.detail.default_version);
     } catch {
-      if (barcodeRef.current === barcode) {
+      if (!controller.signal.aborted && barcodeRef.current === barcode) {
+        if (reset) {
+          setFailed(true);
+          setImages([]);
+          setVersions([]);
+          setMainImageTotal(0);
+          setDetailImageTotal(0);
+          setMainVersion('');
+          setDetailVersion('');
+        }
         message.error('加载图片失败');
       }
     } finally {
-      if (barcodeRef.current === barcode) {
-        setLoading(false);
-      }
+      if (!controller.signal.aborted) setLoading(false);
     }
-  }, [barcode]);
+  }, [barcode, message]);
 
+  const loadedBarcode = useRef<string | null>(null);
   useEffect(() => {
-    if (!barcode) return;
-    mainLoadingMoreRef.current = false;
-    detailLoadingMoreRef.current = false;
-    setMainLoadingMore(false);
-    setDetailLoadingMore(false);
-    setMainShowCount(THUMBNAIL_PAGE_SIZE);
-    setDetailShowCount(THUMBNAIL_PAGE_SIZE);
-    setCollapsedDupVersions(new Set());
-    setMainImagePage(1);
-    setMainImageTotal(0);
-    setDetailImagePage(1);
-    setDetailImageTotal(0);
-    loadBarcodeImages({ resetSelection: true });
-  }, [barcode, loadBarcodeImages]);
+    const reset = loadedBarcode.current !== barcode;
+    loadedBarcode.current = barcode;
+    if (reset) {
+      setInfoTarget(null);
+      setDeleteTarget(null);
+      setVersionDeleteTarget(null);
+      setDupDeleteTarget(null);
+      setDisplayedBarcode(null);
+      setCollapsedDupVersions(new Set());
+    }
+    void loadBarcodeImages(reset);
+    return () => {
+      detailRequest.current?.abort();
+      selectRequest.current++;
+      zoneRequest.current.main++;
+      zoneRequest.current.detail++;
+    };
+  }, [barcode, loadBarcodeImages, refreshRevision]);
 
   const mainImages = useMemo(
     () =>
@@ -193,16 +330,32 @@ const DetailPanel: React.FC<Props> = ({
     [versions, defaultDetailVersion],
   );
 
-  const handleVersionChange = useCallback(
-    (type: 'main' | 'detail', ctime: string) => {
-      if (type === 'main') {
-        setMainVersion(ctime);
-      } else {
-        setDetailVersion(ctime);
-      }
-    },
-    [],
-  );
+  const loadZone = async (type: Kind, version: string, page = 1) => {
+    if (!barcode || loading) return;
+    const request = ++zoneRequest.current[type];
+    const main = type === 'main';
+    const setBusy = main ? setMainLoadingMore : setDetailLoadingMore;
+    setBusy(true);
+    try {
+      const data = await imageApi.list({
+        barcode_exact: barcode, image_type: type, folder_ctime: version || undefined,
+        page, page_size: IMAGE_PAGE_SIZE, sort: 'sequence', order: 'asc',
+      });
+      if (request !== zoneRequest.current[type]) return;
+      setImages(prev => {
+        const retained = page === 1 ? prev.filter(i => i.image_type !== type) : prev;
+        const seen = new Set(retained.map(i => i.id));
+        return [...retained, ...data.items.filter(i => !seen.has(i.id))];
+      });
+      (main ? setMainVersion : setDetailVersion)(version);
+      (main ? setMainImagePage : setDetailImagePage)(page);
+      (main ? setMainImageTotal : setDetailImageTotal)(data.total);
+    } catch {
+      if (request === zoneRequest.current[type]) message.error('加载版本图片失败');
+    } finally {
+      if (request === zoneRequest.current[type]) setBusy(false);
+    }
+  };
 
   const handleSetDefault = useCallback(
     async (type: 'main' | 'detail') => {
@@ -214,6 +367,7 @@ const DetailPanel: React.FC<Props> = ({
           ? { default_main_ctime: ctime }
           : { default_detail_ctime: ctime };
         await barcodeSettingApi.update(barcode, data);
+        if (barcodeRef.current !== barcode) return;
         if (type === 'main') {
           setDefaultMainVersion(ctime);
         } else {
@@ -230,100 +384,33 @@ const DetailPanel: React.FC<Props> = ({
   const mainHasMoreServer = mainImagePage * IMAGE_PAGE_SIZE < mainImageTotal;
   const detailHasMoreServer = detailImagePage * IMAGE_PAGE_SIZE < detailImageTotal;
 
-  const loadMoreMainImages = useCallback(async () => {
-    if (!barcode || mainLoadingMoreRef.current || !mainHasMoreServer) return;
-    mainLoadingMoreRef.current = true;
-    setMainLoadingMore(true);
+  const toggleCheck = useCallback((id: number, type: 'main' | 'detail') => {
+    const selected = new Set(selectionRef.current[type]);
+    if (selected.has(id)) selected.delete(id);
+    else selected.add(id);
+    selectionRef.current = { ...selectionRef.current, [type]: selected };
+    if (type === 'main') selectionCallbacksRef.current.onMainSelectionChange(selected);
+    else selectionCallbacksRef.current.onDetailSelectionChange(selected);
+  }, []);
+
+  const toggleAll = async (imgs: ImageRec[], type: Kind, version: string, hasMore: boolean) => {
+    if (!barcode || selecting) return;
+    const request = zoneRequest.current[type];
+    const token = ++selectRequest.current;
+    setSelecting(type);
     try {
-      const nextPage = mainImagePage + 1;
-      const res = await imageApi.list({ barcode_exact: barcode, image_type: 'main', page: nextPage, page_size: IMAGE_PAGE_SIZE, sort: 'sequence', order: 'asc' });
-      if (barcodeRef.current !== barcode) return;
-      setImages((prev) => {
-        const idSet = new Set(prev.map((i) => i.id));
-        const newItems = res.items.filter((i) => !idSet.has(i.id));
-        return [...prev, ...newItems];
-      });
-      setMainImagePage(nextPage);
-      setMainImageTotal(res.total);
+      const ids = hasMore ? await barcodeApi.zoneIds(barcode, type, version) : imgs.map(img => img.id);
+      if (request !== zoneRequest.current[type]) return;
+      const next = new Set(selectionRef.current[type]);
+      const allSelected = ids.every(id => next.has(id));
+      ids.forEach(id => allSelected ? next.delete(id) : next.add(id));
+      (type === 'main' ? onMainSelectionChange : onDetailSelectionChange)(next);
     } catch {
-      if (barcodeRef.current === barcode) {
-        message.error('加载更多主图失败');
-      }
+      if (token === selectRequest.current) message.error('获取版本图片列表失败');
     } finally {
-      mainLoadingMoreRef.current = false;
-      if (barcodeRef.current === barcode) {
-        setMainLoadingMore(false);
-      }
+      if (token === selectRequest.current) setSelecting(null);
     }
-  }, [barcode, mainImagePage, mainHasMoreServer]);
-
-  const loadMoreDetailImages = useCallback(async () => {
-    if (!barcode || detailLoadingMoreRef.current || !detailHasMoreServer) return;
-    detailLoadingMoreRef.current = true;
-    setDetailLoadingMore(true);
-    try {
-      const nextPage = detailImagePage + 1;
-      const res = await imageApi.list({ barcode_exact: barcode, image_type: 'detail', page: nextPage, page_size: IMAGE_PAGE_SIZE, sort: 'sequence', order: 'asc' });
-      if (barcodeRef.current !== barcode) return;
-      setImages((prev) => {
-        const idSet = new Set(prev.map((i) => i.id));
-        const newItems = res.items.filter((i) => !idSet.has(i.id));
-        return [...prev, ...newItems];
-      });
-      setDetailImagePage(nextPage);
-      setDetailImageTotal(res.total);
-    } catch {
-      if (barcodeRef.current === barcode) {
-        message.error('加载更多详情图失败');
-      }
-    } finally {
-      detailLoadingMoreRef.current = false;
-      if (barcodeRef.current === barcode) {
-        setDetailLoadingMore(false);
-      }
-    }
-  }, [barcode, detailImagePage, detailHasMoreServer]);
-
-  const toggleCheck = useCallback(
-    (id: number, type: 'main' | 'detail') => {
-      const selected =
-        type === 'main' ? new Set(selectedMainIds) : new Set(selectedDetailIds);
-      if (selected.has(id)) selected.delete(id);
-      else selected.add(id);
-      type === 'main'
-        ? onMainSelectionChange(selected)
-        : onDetailSelectionChange(selected);
-    },
-    [
-      selectedMainIds,
-      selectedDetailIds,
-      onMainSelectionChange,
-      onDetailSelectionChange,
-    ],
-  );
-
-  const toggleAll = useCallback(
-    (imgs: ImageRec[], type: 'main' | 'detail') => {
-      // Merge with existing selection so cross-version picks are preserved
-      const currentSet = type === 'main' ? selectedMainIds : selectedDetailIds;
-      const next = new Set(currentSet);
-      const allSelected = imgs.length > 0 && imgs.every((i) => currentSet.has(i.id));
-      if (allSelected) {
-        imgs.forEach((i) => next.delete(i.id));
-      } else {
-        imgs.forEach((i) => next.add(i.id));
-      }
-      type === 'main'
-        ? onMainSelectionChange(next)
-        : onDetailSelectionChange(next);
-    },
-    [
-      selectedMainIds,
-      selectedDetailIds,
-      onMainSelectionChange,
-      onDetailSelectionChange,
-    ],
-  );
+  };
 
   const handleDelete = async (deleteFile: boolean) => {
     if (!deleteTarget || deletingRef.current) return;
@@ -332,10 +419,11 @@ const DetailPanel: React.FC<Props> = ({
       await imageApi.delete(deleteTarget.id, deleteFile);
       message.success(deleteFile ? '已删除索引和文件' : '已删除索引');
       setDeleteTarget(null);
-      setImages((prev) => prev.filter((i) => i.id !== deleteTarget.id));
-      const newMain = new Set(selectedMainIds);
+      void loadBarcodeImages();
+      if (barcodeRef.current !== barcode) { onDeleted(); return; }
+      const newMain = new Set(selectionRef.current.main);
       newMain.delete(deleteTarget.id);
-      const newDetail = new Set(selectedDetailIds);
+      const newDetail = new Set(selectionRef.current.detail);
       newDetail.delete(deleteTarget.id);
       onMainSelectionChange(newMain);
       onDetailSelectionChange(newDetail);
@@ -351,10 +439,15 @@ const DetailPanel: React.FC<Props> = ({
     await loadBarcodeImages();
   }, [loadBarcodeImages]);
 
+  const deletingBarcode = useRef<string | null>(null);
   // Delete task polling
   const deletePolling = useTaskPolling({
     onComplete: () => {
-      reloadImages();
+      if (barcodeRef.current === deletingBarcode.current) {
+        onMainSelectionChange(new Set());
+        onDetailSelectionChange(new Set());
+        void reloadImages();
+      }
       onDeleted();
     },
     successMessage: (task) => `删除完成，共删除 ${task.result_count} 项`,
@@ -363,31 +456,11 @@ const DetailPanel: React.FC<Props> = ({
   const handleVersionDelete = async (deleteFile: boolean) => {
     if (!versionDeleteTarget || deletingRef.current) return;
     deletingRef.current = true;
-    const deletedCtime = versionDeleteTarget.folder_ctime;
-    const deletedImageType = versionDeleteTarget.image_type;
     try {
       const task = await taskApi.createDeleteVersionTask(versionDeleteTarget.id, deleteFile);
+      deletingBarcode.current = barcode;
       deletePolling.startPolling(task.id);
       setVersionDeleteTarget(null);
-      // Reset selection if we deleted the currently selected version
-      if (deletedImageType === 'main' && mainVersion === deletedCtime) {
-        setMainVersion('');
-      }
-      if (deletedImageType === 'detail' && detailVersion === deletedCtime) {
-        setDetailVersion('');
-      }
-      if (deletedImageType === 'main' && defaultMainVersion === deletedCtime) {
-        setDefaultMainVersion('');
-        if (barcode) {
-          barcodeSettingApi.update(barcode, { default_main_ctime: '' }).catch(() => {});
-        }
-      }
-      if (deletedImageType === 'detail' && defaultDetailVersion === deletedCtime) {
-        setDefaultDetailVersion('');
-        if (barcode) {
-          barcodeSettingApi.update(barcode, { default_detail_ctime: '' }).catch(() => {});
-        }
-      }
     } catch {
       message.error('删除版本失败，请重试');
     } finally {
@@ -408,6 +481,7 @@ const DetailPanel: React.FC<Props> = ({
       );
       message.success(deleteFile ? '已删除重复图片和文件' : '已删除重复图片索引');
       setDupDeleteTarget(null);
+      if (barcodeRef.current !== barcode) { onDeleted(); return; }
       // Reset version selection if we deleted the currently selected version
       if (deletedType === 'main' && mainVersion === deletedCtime) {
         setMainVersion('');
@@ -440,71 +514,17 @@ const DetailPanel: React.FC<Props> = ({
   const renderImage = (img: ImageRec, index: number) => {
     const selected = selectedMainIds.has(img.id) || selectedDetailIds.has(img.id);
     return (
-      <div
-        key={img.id}
-        className={`thumb${selected ? ' selected' : ''}`}
-        style={{ animationDelay: `${Math.min(index, 24) * 18}ms` }}
-      >
-        <Image
-          src={imageApi.thumbnailUrl(img.id)}
-          style={{ objectFit: 'cover' }}
-          fallback={PLACEHOLDER_SVG}
-          preview={{
-            src: imageApi.fileUrl(img.id),
-            mask: (
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                <EyeOutlined /> 预览
-              </span>
-            ),
-          }}
-        />
-        <Checkbox
-          className={`thumb-check${selected ? ' always' : ''}`}
-          checked={selected}
-          onChange={() => toggleCheck(img.id, img.image_type as 'main' | 'detail')}
-          onClick={(e) => e.stopPropagation()}
-        />
-        <div className="thumb-tools">
-          <Popover
-            title={
-              <span className="mono" style={{ fontSize: 12 }}>{img.filename}</span>
-            }
-            content={
-              <div style={{ maxWidth: 340, fontSize: 12 }}>
-                <div style={{ marginBottom: 6 }}>
-                  <span style={{ color: 'var(--t3)' }}>路径：</span>
-                  <span className="mono" style={{ wordBreak: 'break-all', userSelect: 'text' }}>{img.file_path}</span>
-                </div>
-                <div style={{ marginBottom: 6 }}>
-                  <span style={{ color: 'var(--t3)' }}>文件夹：</span>
-                  <span className="mono" style={{ wordBreak: 'break-all' }}>{img.folder_path}</span>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--t3)' }}>版本时间：</span>
-                  <span className="mono">{img.folder_ctime?.replace('T', ' ').slice(0, 19)}</span>
-                </div>
-              </div>
-            }
-            trigger="click"
-            placement="left"
-          >
-            <button
-              className="thumb-tool-btn"
-              onClick={(e) => e.stopPropagation()}
-              title="详情"
-            >
-              <InfoCircleOutlined />
-            </button>
-          </Popover>
-          <button
-            className="thumb-tool-btn danger"
-            onClick={(e) => { e.stopPropagation(); setDeleteTarget(img); }}
-            title="删除"
-          >
-            <DeleteOutlined />
-          </button>
-        </div>
-      </div>
+      <ThumbCard
+        // Keep the grid layout stable when replacing the page of results.
+        key={index}
+        img={img}
+        eager={index < 6 && (img.image_type === 'main' || !mainImages.length)}
+        selected={selected}
+        onToggle={toggleCheck}
+        onDelete={setDeleteTarget}
+        onInfo={setInfoTarget}
+        onPreview={openPreview}
+      />
     );
   };
 
@@ -541,8 +561,7 @@ const DetailPanel: React.FC<Props> = ({
                 key={v.id}
                 className={`film-frame${isActive ? ' active' : ''}`}
                 onClick={() => {
-                  if (v.image_type === 'main') setMainVersion(v.folder_ctime);
-                  else setDetailVersion(v.folder_ctime);
+                  if (!isActive) void loadZone(v.image_type as Kind, v.folder_ctime);
                 }}
               >
                 <span className="ff-type">{v.image_type === 'main' ? '主' : '详'}</span>
@@ -619,7 +638,7 @@ const DetailPanel: React.FC<Props> = ({
     const version = isMain ? mainVersion : detailVersion;
     const defaultVersion = isMain ? defaultMainVersion : defaultDetailVersion;
     const options = isMain ? mainVersionOptions : detailVersionOptions;
-    const showCount = isMain ? mainShowCount : detailShowCount;
+    const page = isMain ? mainImagePage : detailImagePage;
     const hasMoreServer = isMain ? mainHasMoreServer : detailHasMoreServer;
     const loadingMore = isMain ? mainLoadingMore : detailLoadingMore;
     const total = isMain ? mainImageTotal : detailImageTotal;
@@ -632,72 +651,44 @@ const DetailPanel: React.FC<Props> = ({
             <Led color={isMain ? 'blue' : 'green'} />
             {title}
             <span className="count-chip" style={{ background: 'var(--ink-4)' }}>
-              {zoneImages.length}
+              {total}
             </span>
           </span>
-          <Select
-            size="small"
-            value={version || undefined}
-            onChange={(v) => handleVersionChange(type, v)}
-            options={options}
-            placeholder={`${title}版本`}
-            style={{ width: 150 }}
-            allowClear
-            onClear={() => handleVersionChange(type, '')}
-          />
-          <Button size="small" onClick={() => toggleAll(zoneImages, type)}>
-            全选{title}
-          </Button>
-          <Button
-            size="small"
-            disabled={!version || version === defaultVersion}
-            onClick={() => handleSetDefault(type)}
-          >
+          <select className="zone-control" aria-label={`${title}版本`}
+            value={version} onChange={event => void loadZone(type, event.target.value)}
+            disabled={loading} aria-busy={loadingMore}>
+            <option value="">全部{title}版本</option>
+            {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
+          <button className="zone-control" disabled={loading || loadingMore || !total || !!selecting}
+            onClick={() => toggleAll(zoneImages, type, version, hasMoreServer)}>
+            {selecting === type ? '选择中…' : `全选${title}`}
+          </button>
+          <button className="zone-control" disabled={loading || loadingMore || !version || version === defaultVersion}
+            onClick={() => handleSetDefault(type)}>
             {version && version === defaultVersion ? '已是默认' : '设为默认'}
-          </Button>
-          <Button
-            size="small"
-            danger
-            type="text"
-            icon={<DeleteOutlined />}
-            title={`删除当前${title}版本`}
-            disabled={!version}
+          </button>
+          <button className="zone-control danger" title={`删除当前${title}版本`}
+            disabled={loading || loadingMore || !version}
             onClick={() => {
               const v = versions.find(
                 (ver) => ver.folder_ctime === version && ver.image_type === type,
               );
               if (v) setVersionDeleteTarget(v);
             }}
-          />
+          ><DeleteOutlined /></button>
         </div>
-        <Image.PreviewGroup>
-          <div className="thumb-grid">
-            {zoneImages.slice(0, showCount).map(renderImage)}
-          </div>
-        </Image.PreviewGroup>
+        <div className="thumb-grid">
+          {zoneImages.map(renderImage)}
+        </div>
         {zoneImages.length === 0 && !loading && (
           <div className="hint" style={{ padding: '10px 0' }}>此版本下暂无{title}</div>
         )}
-        {(zoneImages.length > showCount || hasMoreServer) && (
-          <Button
-            type="link"
-            size="small"
-            loading={loadingMore}
-            onClick={() => {
-              if (hasMoreServer) {
-                isMain ? loadMoreMainImages() : loadMoreDetailImages();
-              } else {
-                isMain
-                  ? setMainShowCount((prev) => prev + THUMBNAIL_PAGE_SIZE)
-                  : setDetailShowCount((prev) => prev + THUMBNAIL_PAGE_SIZE);
-              }
-            }}
-            style={{ padding: 0, marginTop: 8 }}
-          >
-            {hasMoreServer
-              ? `加载更多 (已加载 ${images.filter(i => i.image_type === type).length}/${total})`
-              : `加载更多 (${showCount}/${zoneImages.length})`}
-          </Button>
+        {hasMoreServer && (
+          <button className="zone-more" disabled={loading || loadingMore}
+            onClick={() => loadZone(type, version, page + 1)} style={{ padding: 0, marginTop: 8 }}>
+            {loadingMore ? '加载中…' : '加载更多'} ({zoneImages.length}/{total})
+          </button>
         )}
       </section>
     );
@@ -709,12 +700,24 @@ const DetailPanel: React.FC<Props> = ({
         <span className="hint">BARCODE</span>
         <span className="mono" style={{ fontSize: 15, fontWeight: 700 }}>{barcode}</span>
         <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6 }}>
-          <span className="count-chip main">主 {mainImages.length}</span>
-          <span className="count-chip detail">详 {detailImages.length}</span>
+          <span className="count-chip main">主 {switching ? '…' : mainImageTotal}</span>
+          <span className="count-chip detail">详 {switching ? '…' : detailImageTotal}</span>
         </span>
       </div>
-      <Spin spinning={loading} style={{ flex: 1, minHeight: 0 }}>
-        <div style={{ padding: '12px 16px', overflowY: 'auto', maxHeight: 'calc(100vh - 232px)' }}>
+      {failed && <div className="panel-pad" role="alert">
+        图片加载失败 <button className="zone-control" onClick={() => void loadBarcodeImages(true)}>重试</button>
+      </div>}
+      <div className="detail-body" aria-busy={loading}>
+        {(switching || loading) && (
+          <div className="detail-loading">
+            {!failed && <span className="hint" role="status">正在加载图片…</span>}
+          </div>
+        )}
+        <div ref={scroller} className="detail-scroll" aria-hidden={switching}
+          onClickCapture={switching ? event => {
+            event.preventDefault();
+            event.stopPropagation();
+          } : undefined}>
           {deletePolling.polling && deletePolling.currentTask && (
             <div style={{ marginBottom: 12 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, marginBottom: 6 }}>
@@ -737,11 +740,29 @@ const DetailPanel: React.FC<Props> = ({
           {renderZone('main')}
           {renderZone('detail')}
         </div>
-      </Spin>
+      </div>
 
-      <Modal
+      <ImagePreview key={barcode} ref={previewRef} main={mainImages} detail={detailImages} />
+      {infoTarget && <Modal title={infoTarget.filename} open onCancel={() => setInfoTarget(null)} footer={null}>
+        <div style={{ maxWidth: 340, fontSize: 12 }}>
+          <div style={{ marginBottom: 6 }}>
+            <span style={{ color: 'var(--t3)' }}>路径：</span>
+            <span className="mono" style={{ wordBreak: 'break-all', userSelect: 'text' }}>{infoTarget.file_path}</span>
+          </div>
+          <div style={{ marginBottom: 6 }}>
+            <span style={{ color: 'var(--t3)' }}>文件夹：</span>
+            <span className="mono" style={{ wordBreak: 'break-all' }}>{infoTarget.folder_path}</span>
+          </div>
+          <div>
+            <span style={{ color: 'var(--t3)' }}>版本时间：</span>
+            <span className="mono">{infoTarget.folder_ctime?.replace('T', ' ').slice(0, 19)}</span>
+          </div>
+        </div>
+      </Modal>}
+
+      {deleteTarget && <Modal
         title="删除图片"
-        open={!!deleteTarget}
+        open
         onCancel={() => setDeleteTarget(null)}
         footer={null}
         width={360}
@@ -754,11 +775,11 @@ const DetailPanel: React.FC<Props> = ({
         <div style={{ marginTop: 12, fontSize: 12 }}>
           {deleteTarget && <span className="mono" style={{ color: 'var(--t3)' }}>文件: {deleteTarget.filename}</span>}
         </div>
-      </Modal>
+      </Modal>}
 
-      <Modal
+      {versionDeleteTarget && <Modal
         title="删除版本"
-        open={!!versionDeleteTarget}
+        open
         onCancel={() => setVersionDeleteTarget(null)}
         footer={null}
         width={360}
@@ -772,11 +793,11 @@ const DetailPanel: React.FC<Props> = ({
           <Button onClick={() => handleVersionDelete(false)}>删除索引</Button>
           <Button danger onClick={() => handleVersionDelete(true)}>删除索引和文件</Button>
         </div>
-      </Modal>
+      </Modal>}
 
-      <Modal
+      {dupDeleteTarget && <Modal
         title="删除重复图片"
-        open={!!dupDeleteTarget}
+        open
         onCancel={() => setDupDeleteTarget(null)}
         footer={null}
         width={360}
@@ -790,7 +811,7 @@ const DetailPanel: React.FC<Props> = ({
           <Button onClick={() => handleDuplicateDelete(false)}>删除索引</Button>
           <Button danger onClick={() => handleDuplicateDelete(true)}>删除索引和文件</Button>
         </div>
-      </Modal>
+      </Modal>}
     </div>
   );
 };

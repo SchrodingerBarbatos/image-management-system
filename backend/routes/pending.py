@@ -1,11 +1,11 @@
 from flask import Blueprint, request, jsonify
 from models import session, Image, ScanRoot
 from routes.batch import _maybe_record_deleted_folder
-from versioning import update_all_versions
+from versioning import update_versions_for_barcode
 from routes._utils import (
     JSONPayloadError,
     json_payload_error_response,
-    require_json_array,
+    require_json_array, parse_pagination,
 )
 
 pending_bp = Blueprint('pending', __name__)
@@ -28,8 +28,17 @@ def pending_count():
 
 @pending_bp.route('/pending', methods=['GET'])
 def list_pending():
-    imgs = _pending_query(session).order_by(Image.barcode, Image.sequence).all()
-    return jsonify([_pending_to_dict(img) for img in imgs])
+    query = _pending_query(session).order_by(Image.barcode, Image.sequence, Image.id)
+    if 'page' not in request.args and 'page_size' not in request.args:
+        return jsonify([_pending_to_dict(img) for img in query])
+    try:
+        page, size = parse_pagination()
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    items = query.offset((page - 1) * size).limit(size).all()
+    return jsonify({'items': [_pending_to_dict(img) for img in items],
+                    'total': query.order_by(None).count(), 'page': page, 'page_size': size})
+
 
 @pending_bp.route('/pending/confirm', methods=['POST'])
 def confirm_pending():
@@ -46,8 +55,8 @@ def confirm_pending():
     for i, item in enumerate(data):
         if not isinstance(item, dict):
             return jsonify({'error': f'item {i}: must be an object'}), 400
-        if isinstance(item.get('id'), bool) or not isinstance(item.get('id'), int):
-            return jsonify({'error': f'item {i}: id must be an integer'}), 400
+        if type(item.get('id')) is not int or not 0 < item['id'] <= 2**63 - 1:
+            return jsonify({'error': f'item {i}: id must be a positive 64-bit integer'}), 400
         img_type = item.get('image_type', 'main')
         if img_type not in ('main', 'detail'):
             return jsonify({'error': f'item {i}: image_type must be "main" or "detail", got {img_type!r}'}), 400
@@ -56,7 +65,11 @@ def confirm_pending():
             unique_items.append({'id': item['id'], 'image_type': img_type})
 
     ids = [item['id'] for item in unique_items]
-    pending_images = _pending_query(session).filter(Image.id.in_(ids)).all()
+    pending_images = []
+    for offset in range(0, len(ids), 500):
+        pending_images.extend(_pending_query(session).filter(
+            Image.id.in_(ids[offset:offset + 500])
+        ).all())
     found_ids = {img.id for img in pending_images}
     invalid_ids = [img_id for img_id in ids if img_id not in found_ids]
     if invalid_ids:
@@ -66,16 +79,20 @@ def confirm_pending():
         }), 409
 
     image_type_by_id = {item['id']: item['image_type'] for item in unique_items}
+    affected_barcodes = {img.barcode for img in pending_images}
     for img in pending_images:
         img.image_type = image_type_by_id[img.id]
         img.confirmed = True
     confirmed = len(pending_images)
     session.commit()
-    update_all_versions()
+    for barcode in affected_barcodes:
+        update_versions_for_barcode(barcode)
     return jsonify({'message': f'confirmed {confirmed} images', 'confirmed': confirmed})
 
 @pending_bp.route('/pending/<int:img_id>', methods=['DELETE'])
 def ignore_pending(img_id):
+    if not 0 < img_id <= 2**63 - 1:
+        return jsonify({'error': 'invalid image id'}), 400
     img = _pending_query(session).filter(Image.id == img_id).one_or_none()
     if not img:
         if session.get(Image, img_id) is not None:

@@ -202,6 +202,16 @@ def test_pending_confirm_validation(client, sess):
 # ===================================================================
 
 
+def test_pending_rejects_out_of_range_ids_atomically(client, sess):
+    _make_root(sess)
+    img = _make_image(sess, "BC1")
+    invalid_id = 2**63
+    response = client.post('/api/pending/confirm', json=[{'id': img.id}, {'id': invalid_id}])
+    assert response.status_code == 400
+    assert client.delete(f'/api/pending/{invalid_id}').status_code == 400
+    assert not sess.get(Image, img.id).confirmed
+
+
 def test_pending_ignore_deletes_image(client, sess):
     """DELETE /api/pending/<id> deletes the image."""
     _make_root(sess)
@@ -231,3 +241,17 @@ def test_pending_ignore_not_found(client, sess):
     _make_root(sess)
     resp = client.delete('/api/pending/99999')
     assert resp.status_code == 404
+
+
+def test_pending_pagination_and_scoped_version_updates(client, sess, monkeypatch):
+    import routes.pending
+    _make_root(sess)
+    ids = [_make_image(sess, 'A', filename=f'{i}.jpg').id for i in range(2)]
+    last = _make_image(sess, 'B').id
+    page = client.get('/api/pending?page=2&page_size=2').get_json()
+    assert page['total'] == 3 and [item['id'] for item in page['items']] == [last]
+    assert client.get('/api/pending?page=0').status_code == 400
+    updated = []
+    monkeypatch.setattr(routes.pending, 'update_versions_for_barcode', updated.append)
+    response = client.post('/api/pending/confirm', json=[{'id': i, 'image_type': 'main'} for i in ids])
+    assert response.get_json()['confirmed'] == 2 and updated == ['A']

@@ -12,6 +12,19 @@ interface Props {
   refreshRevision: number;
 }
 
+const LibrarySearch = React.memo(({ total, onSearch }: { total: number; onSearch: (value: string) => void }) => (
+  <div className="toolbar" style={{ flex: 'none' }}>
+    <Input.Search
+      placeholder="输入条码搜索…"
+      allowClear
+      onSearch={onSearch}
+      style={{ width: 300 }}
+      prefix={<SearchOutlined />}
+    />
+    <span className="hint">共 {total} 条码</span>
+  </div>
+));
+
 const LibraryView: React.FC<Props> = ({ onDataChanged, refreshRevision }) => {
   const { message } = App.useApp();
   // Barcode-level table data
@@ -37,28 +50,49 @@ const LibraryView: React.FC<Props> = ({ onDataChanged, refreshRevision }) => {
   const [exportProgress, setExportProgress] = useState<{ progress: number; total: number } | null>(null);
   const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const [localRevision, setLocalRevision] = useState(0);
+  const listRequest = useRef(0);
+
   // Delete task polling
   const deletePolling = useTaskPolling({
     onComplete: () => {
       setSelectedMainIds(new Set()); setSelectedDetailIds(new Set());
       setSelectedBarcodes(new Set());
       setCapturedAllIds([]);
-      fetchBarcodes();
+      setLocalRevision(value => value + 1);
       onDataChanged();
     },
     successMessage: (task) => `删除完成，共删除 ${task.result_count} 张图片`,
   });
 
   const fetchBarcodes = useCallback(() => {
+    const id = ++listRequest.current;
     setLoading(true);
     barcodeApi.list({ barcode: barcode || undefined, page, page_size: pageSize, sort: sortField, order: sortOrder })
-      .then(res => { setBarcodes(res.items); setTotal(res.total); })
-      .finally(() => setLoading(false));
-  }, [barcode, page, pageSize, sortField, sortOrder]);
+      .then(res => {
+        if (id !== listRequest.current) return;
+        setBarcodes(res.items);
+        setTotal(res.total);
+        if (!res.items.length && page > 1) setPage(Math.max(1, Math.ceil(res.total / pageSize)));
+      })
+      .catch(() => { if (id === listRequest.current) message.error('加载条码失败'); })
+      .finally(() => { if (id === listRequest.current) setLoading(false); });
+  }, [barcode, page, pageSize, sortField, sortOrder, message]);
 
   useEffect(() => {
     fetchBarcodes();
-  }, [fetchBarcodes, refreshRevision]);
+    return () => { listRequest.current++; };
+  }, [fetchBarcodes, refreshRevision, localRevision]);
+
+  const handleRowClick = useCallback((bc: string) => {
+    setSelectedBarcode(bc);
+    setSelectedMainIds(new Set());
+    setSelectedDetailIds(new Set());
+  }, []);
+  const changePage = useCallback((p: number, ps: number) => { setPage(p); setPageSize(ps); }, []);
+  const changeSort = useCallback((field: string, order: 'asc' | 'desc') => {
+    setPage(1); setSortField(field); setSortOrder(order);
+  }, []);
 
   // Cleanup export poll timer on unmount
   useEffect(() => {
@@ -93,17 +127,20 @@ const LibraryView: React.FC<Props> = ({ onDataChanged, refreshRevision }) => {
     try {
       const barcodeIds = await resolveBarcodeImageIds();
       const allIds = [...new Set([...Array.from(allSelectedIds), ...barcodeIds])];
+      if (!allIds.length) { message.warning('没有可删除的图片'); return; }
       setCapturedAllIds(allIds);
       setBatchDeleteVisible(true);
+    } catch {
+      message.error('读取所选图片失败，请重试');
     } finally { setBatchLoading(false); }
   };
 
   const handleBatchExport = async () => {
-    const barcodeIds = await resolveBarcodeImageIds();
-    const allIds = [...new Set([...Array.from(allSelectedIds), ...barcodeIds])];
-    if (allIds.length === 0) return;
     setBatchLoading(true);
     try {
+      const barcodeIds = await resolveBarcodeImageIds();
+      const allIds = [...new Set([...allSelectedIds, ...barcodeIds])];
+      if (!allIds.length) { setBatchLoading(false); message.warning('没有可导出的图片'); return; }
       const res = await imageApi.batchExport(allIds);
       const skipped = res.scanroot_excluded + (res.version_filtered || 0);
       if (res.total === 0) {
@@ -171,21 +208,13 @@ const LibraryView: React.FC<Props> = ({ onDataChanged, refreshRevision }) => {
     onDataChanged();
   }, [fetchBarcodes, onDataChanged]);
 
+  const search = useCallback((value: string) => { setBarcode(value); setPage(1); }, []);
   const selectionCount = allSelectedIds.size;
   const hasSelection = selectionCount > 0 || selectedBarcodes.size > 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
-      <div className="toolbar" style={{ flex: 'none' }}>
-        <Input.Search
-          placeholder="输入条码搜索…"
-          allowClear
-          onSearch={(value) => { setBarcode(value); setPage(1); }}
-          style={{ width: 300 }}
-          prefix={<SearchOutlined />}
-        />
-        <span className="hint">共 {total} 条码</span>
-      </div>
+      <LibrarySearch total={total} onSearch={search} />
 
       <div className="library-grid" style={{ flex: 1 }}>
         <div className="library-left">
@@ -196,19 +225,16 @@ const LibraryView: React.FC<Props> = ({ onDataChanged, refreshRevision }) => {
               selectedBarcode={selectedBarcode}
               selectedBarcodes={selectedBarcodes}
               onSelectionChange={setSelectedBarcodes}
-              onRowClick={(bc) => {
-                setSelectedBarcode(bc);
-                setSelectedMainIds(new Set());
-                setSelectedDetailIds(new Set());
-              }}
-              onPageChange={(p, ps) => { setPage(p); setPageSize(ps); }}
-              onSortChange={(field, order) => { setSortField(field); setSortOrder(order); }}
+              onRowClick={handleRowClick}
+              onPageChange={changePage}
+              onSortChange={changeSort}
             />
           </div>
         </div>
         <div className="library-right">
           <DetailPanel
             barcode={selectedBarcode}
+            refreshRevision={refreshRevision + localRevision}
             selectedMainIds={selectedMainIds}
             selectedDetailIds={selectedDetailIds}
             onMainSelectionChange={setSelectedMainIds}
@@ -226,12 +252,13 @@ const LibraryView: React.FC<Props> = ({ onDataChanged, refreshRevision }) => {
             {selectionCount > 0 && selectedBarcodes.size > 0 && ' +'}
             {selectedBarcodes.size > 0 && <> <strong>{selectedBarcodes.size}</strong> 条码</>}
           </span>
-          <Button icon={<ExportOutlined />} loading={batchLoading} onClick={handleBatchExport}>
-            批量导出
-          </Button>
-          <Button icon={<DeleteOutlined />} danger loading={batchLoading} onClick={handleBatchDelete}>
-            批量删除
-          </Button>
+          <button className="zone-control" disabled={batchLoading || deletePolling.polling} onClick={handleBatchExport}>
+            <ExportOutlined /> 批量导出
+          </button>
+          <button className="zone-control danger" disabled={batchLoading || deletePolling.polling} onClick={handleBatchDelete}>
+            <DeleteOutlined /> 批量删除
+          </button>
+          {batchLoading && <span role="status">处理中…</span>}
         </div>
       )}
 
@@ -264,16 +291,16 @@ const LibraryView: React.FC<Props> = ({ onDataChanged, refreshRevision }) => {
         />
       )}
 
-      <Modal title="批量删除" open={batchDeleteVisible} onCancel={() => setBatchDeleteVisible(false)}
+      {batchDeleteVisible && <Modal title="批量删除" open onCancel={() => setBatchDeleteVisible(false)}
         footer={null} width={400}>
         <p>确定删除选中的 <strong className="mono">{capturedAllIds.length}</strong> 条记录？</p>
         <div className="modal-actions">
           <Button onClick={() => executeBatchDelete(false)}>删除索引</Button>
           <Button danger onClick={() => executeBatchDelete(true)}>删除索引和文件</Button>
         </div>
-      </Modal>
+      </Modal>}
     </div>
   );
 };
 
-export default LibraryView;
+export default React.memo(LibraryView);

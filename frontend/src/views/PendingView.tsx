@@ -1,3 +1,4 @@
+import { useViewOpened, useViewReturn } from '../shell/CachedView';
 import React, { useState, useEffect } from 'react';
 import { Table, Button, App } from 'antd';
 import { CheckOutlined } from '@ant-design/icons';
@@ -11,30 +12,56 @@ interface Props {
 const PendingView: React.FC<Props> = ({ onConfirmed }) => {
   const { message } = App.useApp();
   const [items, setItems] = useState<ImageRec[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [selectedType, setSelectedType] = useState<'main' | 'detail'>('main');
 
-  const fetchPending = () => {
-    setLoading(true);
-    pendingApi.list().then(setItems).finally(() => setLoading(false));
-  };
-
-  useEffect(() => { fetchPending(); }, []);
-
-  const handleConfirm = async () => {
-    if (selectedRowKeys.length === 0) return;
-    const toConfirm = selectedRowKeys.map(Number).map(id => ({ id, image_type: selectedType }));
-    await pendingApi.confirm(toConfirm);
-    message.success(`已确认 ${selectedRowKeys.length} 条`);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [revision, setRevision] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const pageSize = 50;
+  useViewReturn(() => {
     setSelectedRowKeys([]);
-    fetchPending();
-    onConfirmed();
-  };
+    setRevision(value => value + 1);
+  });
 
-  const handleIgnore = async (id: number) => {
-    await pendingApi.ignore(id);
-    fetchPending();
+  const opened = useViewOpened();
+  useEffect(() => {
+    if (!opened) return;
+    let active = true;
+    setLoading(true);
+    pendingApi.list(page, pageSize).then(data => {
+      if (!active) return;
+      setTotal(data.total);
+      setItems(data.items);
+      if (!data.items.length && page > 1) setPage(Math.max(1, Math.ceil(data.total / pageSize)));
+    }).catch(() => {
+      if (active) message.error('加载待确认图片失败');
+    }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [opened, page, revision, message]);
+
+  const submit = async (ignoredId?: number) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      if (ignoredId !== undefined) {
+        await pendingApi.ignore(ignoredId);
+        setSelectedRowKeys(keys => keys.filter(key => key !== ignoredId));
+      } else {
+        await pendingApi.confirm(selectedRowKeys.map(id => ({ id: Number(id), image_type: selectedType })));
+        message.success(`已确认 ${selectedRowKeys.length} 条`);
+        setSelectedRowKeys([]);
+      }
+      onConfirmed();
+    } catch (err: any) {
+      message.error(err?.response?.data?.error || '处理失败，请重试');
+      if (err?.response?.status === 409) setSelectedRowKeys([]);
+    } finally {
+      setSaving(false);
+      setRevision(r => r + 1);
+    }
   };
 
   const columns = [
@@ -48,7 +75,7 @@ const PendingView: React.FC<Props> = ({ onConfirmed }) => {
     { title: '大小', dataIndex: 'file_size', width: 90,
       render: (s: number) => <span className="mono">{(s / 1024).toFixed(0)} KB</span> },
     { title: '操作', width: 70, render: (_: unknown, r: ImageRec) => (
-      <Button size="small" type="link" onClick={() => handleIgnore(r.id)}>忽略</Button>
+      <Button size="small" type="link" disabled={saving} onClick={() => submit(r.id)}>忽略</Button>
     )},
   ];
 
@@ -69,7 +96,7 @@ const PendingView: React.FC<Props> = ({ onConfirmed }) => {
           <Button
             type="primary"
             icon={<CheckOutlined />}
-            onClick={handleConfirm}
+            loading={saving} onClick={() => submit()}
             disabled={selectedRowKeys.length === 0}
           >
             确认选中 ({selectedRowKeys.length})
@@ -78,18 +105,20 @@ const PendingView: React.FC<Props> = ({ onConfirmed }) => {
       </div>
 
       <div className="panel">
-        <Table
+        {loading && !items.length ? (
+          <div className="panel-pad hint" role="status">正在加载待确认图片…</div>
+        ) : <Table
           rowKey="id"
           columns={columns}
           dataSource={items}
-          loading={loading}
+          loading={loading || saving}
           size="small"
-          rowSelection={{ selectedRowKeys, onChange: keys => setSelectedRowKeys(keys) }}
-          pagination={{ pageSize: 50, showTotal: (t) => `共 ${t} 条` }}
-        />
+          rowSelection={{ preserveSelectedRowKeys: true, selectedRowKeys, onChange: keys => setSelectedRowKeys(keys) }}
+          pagination={{ pageSize, current: page, total, onChange: setPage, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }}
+        />}
       </div>
     </>
   );
 };
 
-export default PendingView;
+export default React.memo(PendingView);

@@ -498,3 +498,95 @@ def test_scan_worker_recovers_committed_changes_after_interruption(
         for job_id in (interrupted_id, retry_id):
             scan_route._scan_jobs.pop(job_id, None)
             scan_route._scan_cancel_flags.pop(job_id, None)
+
+
+def test_fingerprint_detects_same_size_writes_within_one_second(tmp_path):
+    import scanner
+    path = tmp_path / 'same.jpg'
+    path.write_bytes(b'one')
+    os.utime(path, ns=(1700000000100000000,) * 2)
+    first = scanner.file_fingerprint(path)
+    assert first.startswith('v2:3:')
+    path.write_bytes(b'two')
+    os.utime(path, ns=(1700000000200000000,) * 2)
+    second = scanner.file_fingerprint(path)
+    assert first != second
+
+
+@pytest.mark.parametrize('recursive', [False, True])
+def test_incomplete_walk_never_prunes_images(sess, monkeypatch, tmp_path, recursive):
+    import scanner
+    monkeypatch.setattr(scanner, 'session', sess)
+    root = ScanRoot(path=str(tmp_path), enabled=True, recursive=recursive)
+    sess.add(root)
+    sess.flush()
+    sess.add(Image(barcode='BC', image_type='main', filename='lost.jpg', ext='jpg',
+                   file_path=str(tmp_path / 'lost.jpg'), folder_path=str(tmp_path),
+                   scan_root_id=root.id, status='active', confirmed=True))
+    sess.commit()
+
+    def incomplete(path, onerror):
+        yield path, [], []
+        onerror(PermissionError('access denied'))
+
+    if recursive:
+        monkeypatch.setattr(scanner.os, 'walk', incomplete)
+    else:
+        def fail(path):
+            raise PermissionError('access denied')
+        monkeypatch.setattr(scanner, '_walk_nonrecursive', fail)
+    with pytest.raises(scanner.ScanTraversalError, match='access denied'):
+        scanner.count_image_files([root])
+    with pytest.raises(scanner.ScanTraversalError, match='access denied'):
+        scanner.scan_root(root.id, full_scan=True)
+    assert sess.query(Image).one().status == 'active'
+
+
+def test_scan_unchanged_directory_is_batched(sess, engine, monkeypatch, tmp_path):
+    import scanner
+    monkeypatch.setattr(scanner, 'session', sess)
+    monkeypatch.setattr(scanner, 'thumbnail_exists', lambda _: True)
+    monkeypatch.setattr(scanner, 'file_fingerprint', lambda _: 'v2:3:1700000000123456700')
+    monkeypatch.setattr(scanner, 'generate_thumbnail', lambda *_: pytest.fail('unexpected rehash'))
+    root = ScanRoot(path=str(tmp_path), enabled=True, recursive=False)
+    sess.add(root)
+    sess.flush()
+    names = [f'{i}.jpg' for i in range(1001)]
+    monkeypatch.setattr(scanner, '_walk_nonrecursive', lambda path: [(path, [], names)])
+    for i, name in enumerate(names):
+        sess.add(Image(barcode='BC', image_type='main', filename=name, ext='jpg',
+                       file_path=str(tmp_path / name), folder_path=str(tmp_path),
+                       scan_root_id=root.id, status='active', confirmed=True,
+                       md5_hash='v2:3:1700000000123456700',
+                       content_md5='m', phash='p'))
+    sess.commit()
+    statements = []
+    event.listen(engine, 'before_cursor_execute', lambda *args: statements.append(args[2]))
+    result = scanner.scan_root(root.id, full_scan=True)
+    assert result['skipped'] == 1001
+    assert len(statements) < 15
+    assert sess.query(Image).filter_by(md5_hash='v2:3:1700000000123456700').count() == 1001
+
+
+def test_changed_file_stat_error_prevents_full_scan_pruning(sess, monkeypatch, tmp_path):
+    import scanner
+    monkeypatch.setattr(scanner, 'session', sess)
+    root = ScanRoot(path=str(tmp_path), enabled=True, recursive=False)
+    sess.add(root)
+    sess.flush()
+    path = tmp_path / 'changed.jpg'
+    path.write_bytes(b'new')
+    sess.add(Image(barcode='BC', filename=path.name, ext='jpg', file_path=str(path),
+                   folder_path=str(tmp_path), scan_root_id=root.id, md5_hash='old'))
+    sess.commit()
+    original = scanner.os.path.getsize
+
+    def fail_size(filename):
+        if str(filename) == str(path):
+            raise PermissionError('temporary read error')
+        return original(filename)
+
+    monkeypatch.setattr(scanner.os.path, 'getsize', fail_size)
+    with pytest.raises(scanner.ScanTraversalError, match='temporary read error'):
+        scanner.scan_root(root.id, full_scan=True)
+    assert sess.query(Image).one().md5_hash == 'old'

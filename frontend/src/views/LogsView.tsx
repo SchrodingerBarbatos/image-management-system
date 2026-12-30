@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
-import { Switch, Button, Table, Popconfirm, App, Spin, Tooltip, Input, Tag, Alert } from 'antd';
+import { Switch, Button, Popconfirm, App, Spin, Tooltip, Input, Tag, Alert } from 'antd';
 import {
   FolderOpenOutlined,
   DeleteOutlined,
@@ -44,13 +44,16 @@ const LogsView: React.FC = () => {
   );
   const [tokenInput, setTokenInput] = useState('');
   const [restartRequired, setRestartRequired] = useState(false);
-  const [loading, setLoading] = useState(false);
+  // Do not mount the editable form with defaults before the initial fetch.
+  const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [networkSaving, setNetworkSaving] = useState(false);
   const [clearing, setClearing] = useState(false);
 
   const fetchData = async () => {
     setLoading(true);
+    setLoadFailed(false);
     try {
       const [networkRes, debugRes, dirRes] = await Promise.all([
         settingsApi.getNetworkSettings(),
@@ -65,9 +68,10 @@ const LogsView: React.FC = () => {
       setLogDir(dirRes.log_dir);
       setLogFiles(dirRes.files);
     } catch {
-      message.error('加载系统设置信息失败');
+      setLoadFailed(true);
     } finally {
-      setLoading(false);
+      // Let another navigation interrupt mounting the settings controls.
+      React.startTransition(() => setLoading(false));
     }
   };
 
@@ -203,21 +207,18 @@ const LogsView: React.FC = () => {
     }
   };
 
-  const columns = [
-    { title: '文件名', dataIndex: 'name',
-      render: (v: string) => <span className="mono" style={{ fontSize: 11.5 }}>{v}</span> },
-    { title: '大小', dataIndex: 'size', width: 100,
-      render: (size: number) => <span className="mono">{formatSize(size)}</span> },
-    { title: '最后修改', dataIndex: 'modified', width: 190,
-      render: (ts: number) => <span className="mono">{formatTime(ts)}</span> },
-  ];
-
   if (loading) {
     return (
       <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 80 }}>
         <Spin />
       </div>
     );
+  }
+
+  if (loadFailed) {
+    return <div className="panel panel-pad" role="alert">
+      加载系统设置信息失败 <Button onClick={fetchData}>重试</Button>
+    </div>;
   }
 
   const networkDirty = lanMode !== savedLanMode;
@@ -381,14 +382,22 @@ const LogsView: React.FC = () => {
             </Popconfirm>
           </span>
         </div>
-        <Table
-          rowKey="name"
-          columns={columns}
-          dataSource={logFiles}
-          size="small"
-          pagination={false}
-          locale={{ emptyText: '暂无日志文件' }}
-        />
+        {logFiles.length === 0 ? (
+          <div className="panel-pad hint">暂无日志文件</div>
+        ) : (
+          <div className="data-table">
+            <table aria-label="日志文件">
+              <thead><tr><th scope="col">文件名</th><th scope="col">大小</th><th scope="col">最后修改</th></tr></thead>
+              <tbody>
+                {logFiles.map(file => (
+                  <tr key={file.name}>
+                    <td>{file.name}</td><td>{formatSize(file.size)}</td><td>{formatTime(file.modified)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );

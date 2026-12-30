@@ -106,12 +106,37 @@ def list_barcodes():
     if barcode_filter:
         filters.append(Image.barcode.like(f'%{barcode_filter}%'))
 
+    try:
+        page, page_size = parse_pagination(default_page_size=50, max_page_size=_MAX_PAGE_SIZE)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    sort = request.args.get('sort', 'barcode')
+    if sort not in _BARCODE_SORT_WHITELIST:
+        sort = 'barcode'
+    reverse = request.args.get('order') == 'desc'
+    visible = session.query(Image.barcode).join(
+        ScanRoot, Image.scan_root_id == ScanRoot.id
+    ).filter(*filters).distinct()
+    total = visible.count()
+
+    # When sorting by barcode, page the keys before joining and aggregating.
+    if sort == 'barcode':
+        keys = [row[0] for row in visible.order_by(
+            Image.barcode.desc() if reverse else Image.barcode.asc()
+        ).offset((page - 1) * page_size).limit(page_size)]
+        filters.append(Image.barcode.in_(keys))
+
     # Single subquery for both main+detail version counts (was 2 subqueries + 2 outerjoins)
     ver_sub = session.query(
         ImageVersion.barcode,
         func.sum(case((ImageVersion.image_type == 'main', 1), else_=0)).label('main_vc'),
         func.sum(case((ImageVersion.image_type == 'detail', 1), else_=0)).label('detail_vc'),
-    ).group_by(ImageVersion.barcode).subquery()
+    )
+    if sort == 'barcode':
+        ver_sub = ver_sub.filter(ImageVersion.barcode.in_(keys))
+    elif barcode_filter:
+        ver_sub = ver_sub.filter(ImageVersion.barcode.like(f'%{barcode_filter}%'))
+    ver_sub = ver_sub.group_by(ImageVersion.barcode).subquery()
 
     # Main aggregation query
     q = session.query(
@@ -126,27 +151,11 @@ def list_barcodes():
         ver_sub, Image.barcode == ver_sub.c.barcode
     ).group_by(Image.barcode)
 
-    # Count distinct barcodes for total
-    total = session.query(func.count(func.distinct(Image.barcode))).filter(*filters).join(
-        ScanRoot, Image.scan_root_id == ScanRoot.id
-    ).scalar()
-
-    # Sort
-    sort = request.args.get('sort', 'barcode')
-    if sort not in _BARCODE_SORT_WHITELIST:
-        sort = 'barcode'
-    reverse = request.args.get('order') == 'desc'
     sort_col = Image.barcode if sort == 'barcode' else sort
-    # sort_col may be a string label (e.g. 'main_count'), resolved by SQLAlchemy via query labels.
-    # Must stay in sync with label names in the SELECT clause above.
     q = q.order_by(desc(sort_col) if reverse else asc(sort_col))
-
-    # Paginate — cap page_size to prevent accidental large queries
-    try:
-        page, page_size = parse_pagination(default_page_size=50, max_page_size=_MAX_PAGE_SIZE)
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
-    rows = q.offset((page - 1) * page_size).limit(page_size).all()
+    if sort != 'barcode':
+        q = q.order_by(Image.barcode).offset((page - 1) * page_size).limit(page_size)
+    rows = q.all()
 
     return jsonify({
         'items': [{
@@ -212,24 +221,30 @@ def list_images():
     image_type = request.args.get('image_type')
     if image_type:
         q = q.filter(Image.image_type == image_type)
+    if request.args.get('folder_ctime'):
+        q = q.filter(Image.folder_ctime == request.args['folder_ctime'])
     scan_root_id = request.args.get('scan_root_id')
     if scan_root_id:
         try:
             scan_root_id = int(scan_root_id)
         except (ValueError, TypeError):
             return jsonify({'error': 'scan_root_id 必须为正整数'}), 400
-        if scan_root_id < 1:
+        if not 0 < scan_root_id <= 2**63 - 1:
             return jsonify({'error': 'scan_root_id 必须为正整数'}), 400
         q = q.filter(Image.scan_root_id == scan_root_id)
     confirmed = request.args.get('confirmed')
     if confirmed is not None:
         q = q.filter(Image.confirmed == (confirmed == 'true'))
+    if request.args.get('ids_only') == 'true':
+        if not barcode_exact or image_type not in ('main', 'detail'):
+            return jsonify({'error': 'barcode_exact and image_type required'}), 400
+        return jsonify({'ids': [row.id for row in q.with_entities(Image.id)]})
     sort = request.args.get('sort', 'created_at')
     if sort not in _SORT_WHITELIST:
         sort = 'created_at'
     col = getattr(Image, sort)
     order = col.desc() if request.args.get('order') == 'desc' else col.asc()
-    q = q.order_by(order)
+    q = q.order_by(order, Image.id)
     try:
         page, page_size = parse_pagination(default_page_size=50, max_page_size=_MAX_PAGE_SIZE)
     except ValueError as e:
@@ -251,18 +266,54 @@ def get_image(img_id):
         return jsonify({'error': 'not found'}), 404
     if not root.enabled:
         return jsonify({'error': 'scan root is disabled'}), 403
+    return jsonify({'image': _image_to_dict(img), 'versions': _barcode_versions(img.barcode)})
+
+
+def _barcode_versions(barcode):
     versions = session.query(ImageVersion).filter(
-        ImageVersion.barcode == img.barcode
+        ImageVersion.barcode == barcode
     ).order_by(ImageVersion.image_type.desc(), ImageVersion.folder_ctime.desc()).all()
-    return jsonify({
-        'image': _image_to_dict(img),
-        'versions': [{
+    return [{
             'id': v.id, 'barcode': v.barcode, 'image_type': v.image_type, 'version_label': v.version_label,
             'folder_ctime': v.folder_ctime, 'content_hash': v.content_hash,
             'is_latest': v.is_latest, 'created_at': v.created_at,
             'duplicate_mtimes': json.loads(v.duplicate_mtimes) if v.duplicate_mtimes else [],
-        } for v in versions],
-    })
+        } for v in versions]
+
+
+@images_bp.route('/barcodes/<barcode>/detail', methods=['GET'])
+def barcode_detail(barcode):
+    """Resolve defaults before paging, including versions outside the first page."""
+    try:
+        _, size = parse_pagination(default_page_size=48, max_page_size=_MAX_PAGE_SIZE)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+
+    setting = session.query(BarcodeSetting).filter_by(barcode=barcode).first()
+    versions = _barcode_versions(barcode)
+    response = {'versions': versions}
+    for kind in ('main', 'detail'):
+        default = getattr(setting, f'default_{kind}_ctime', '') or ''
+        candidates = [v for v in versions if v['image_type'] == kind]
+        requested = request.args.get(kind, default)
+        if requested and not any(v['folder_ctime'] == requested for v in candidates):
+            requested = default if any(v['folder_ctime'] == default for v in candidates) else None
+        if requested is None or (not requested and kind not in request.args):
+            requested = next((v['folder_ctime'] for v in candidates if v['is_latest']), '')
+        query = session.query(Image).join(ScanRoot, Image.scan_root_id == ScanRoot.id).filter(
+            Image.barcode == barcode, Image.image_type == kind,
+            ScanRoot.enabled.is_(True), Image.status == 'active',
+        )
+        if requested:
+            query = query.filter(Image.folder_ctime == requested)
+        rows = query.order_by(Image.sequence, Image.id).limit(size + 1).all()
+        response[kind] = {
+            'version': requested, 'default_version': default,
+            'items': [_image_to_dict(img) for img in rows[:size]],
+            'total': query.count() if len(rows) > size else len(rows),
+        }
+    return jsonify(response)
+
 
 @images_bp.route('/images/<int:img_id>', methods=['PUT'])
 def update_image(img_id):

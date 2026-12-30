@@ -1,4 +1,4 @@
-import re, os, hashlib, datetime, uuid, logging
+import re, os, stat, hashlib, datetime, uuid, logging
 from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from models import (session, Image, ImageVersion, ScanRoot, RejectedBarcode,
@@ -10,6 +10,11 @@ _log = logging.getLogger(__name__)
 
 class ScanCancelled(Exception):
     """Raised when a scan is cancelled by the user."""
+    pass
+
+
+class ScanTraversalError(OSError):
+    """Raised when a scan cannot inspect every directory in its root."""
     pass
 
 
@@ -164,6 +169,7 @@ def file_fingerprint(filepath):
     except OSError:
         return ''
 
+
 def compute_md5(filepath):
     """Compute MD5 hash of a file (reads content). Only called for
     new files or files whose fingerprint has changed.
@@ -178,13 +184,28 @@ def compute_md5(filepath):
         return ''
 
 def _walk_nonrecursive(path):
-    """Yield (dirpath, [], filenames) for a single directory, with error handling."""
+    """Yield a single directory, allowing access failures to reach the caller."""
+    entries = os.listdir(path)
+    files = []
+    for entry in entries:
+        entry_stat = os.stat(os.path.join(path, entry))
+        if stat.S_ISREG(entry_stat.st_mode):
+            files.append(entry)
+    yield path, [], files
+
+
+def _walk_root(path, recursive):
+    """Fail immediately if the listing is incomplete, before leftover cleanup."""
+    def fail(error):
+        raise error
+
     try:
-        entries = os.listdir(path)
-        files = [e for e in entries if os.path.isfile(os.path.join(path, e))]
-        yield path, [], files
-    except OSError:
-        return
+        if recursive:
+            yield from os.walk(path, onerror=fail)
+        else:
+            yield from _walk_nonrecursive(path)
+    except OSError as error:
+        raise ScanTraversalError(f'无法完整读取扫描目录 {path!r}，{error}') from error
 
 
 def count_image_files(roots, progress_callback=None, is_cancelled=None):
@@ -197,52 +218,32 @@ def count_image_files(roots, progress_callback=None, is_cancelled=None):
     Raises ScanCancelled if is_cancelled returns True."""
     total = 0
     for i, r in enumerate(roots):
-        walk = os.walk if r.recursive else _walk_nonrecursive
-        try:
-            for dirpath, _, filenames in walk(r.path):
-                if is_cancelled and is_cancelled():
-                    raise ScanCancelled()
-                for fname in filenames:
-                    ext = os.path.splitext(fname)[1].lower()
-                    if ext in IMAGE_EXTS:
-                        total += 1
-                if progress_callback:
-                    progress_callback('counting',
-                        counting_root_index=i + 1,
-                        counting_total_roots=len(roots),
-                        counting_current_dir=dirpath,
-                        counted_files=total)
-        except OSError:
-            continue
+        for dirpath, _, filenames in _walk_root(r.path, r.recursive):
+            if is_cancelled and is_cancelled():
+                raise ScanCancelled()
+            for fname in filenames:
+                ext = os.path.splitext(fname)[1].lower()
+                if ext in IMAGE_EXTS:
+                    total += 1
+            if progress_callback:
+                progress_callback('counting',
+                    counting_root_index=i + 1,
+                    counting_total_roots=len(roots),
+                    counting_current_dir=dirpath,
+                    counted_files=total)
     return total
-
-# Lightweight tuple for dir_index entries to avoid loading full ORM objects.
-# Fields: (image_id, barcode, md5_hash, image_type)
-_IDX_ID = 0
-_IDX_BARCODE = 1
-_IDX_MD5 = 2
-_IDX_IMAGE_TYPE = 3
 
 # Batch sizes
 _THUMB_BATCH_SIZE = 300  # process thumbnails every N files during walk
-_LEFTOVER_BATCH_SIZE = 500
 
 
 def _build_dir_index(root_id, dirpath):
-    """Load a lightweight index of images for a specific directory.
-    Returns {file_path: (image_id, barcode, md5_hash, image_type)}.
-    Uses Core expression to bypass ORM identity map entirely."""
-    result = {}
+    """Fetch the metadata needed to skip an unchanged directory in one query."""
     stmt = select(
-        Image.id, Image.file_path, Image.barcode, Image.md5_hash, Image.image_type
-    ).where(
-        Image.scan_root_id == root_id,
-        Image.folder_path == dirpath,
-    )
-    rows = session.execute(stmt)
-    for row in rows:
-        result[row.file_path] = (row.id, row.barcode, row.md5_hash, row.image_type)
-    return result
+        Image.id, Image.file_path, Image.barcode, Image.md5_hash, Image.image_type,
+        Image.status, Image.content_md5, Image.phash,
+    ).where(Image.scan_root_id == root_id, Image.folder_path == dirpath)
+    return {row.file_path: row for row in session.execute(stmt)}
 
 
 def _insert_rejected_ignore(root_id, barcode, file_path, filename, reason):
@@ -305,26 +306,20 @@ def _flush_hash_updates_core(md5_updates, phash_updates, sess=None, *, fingerpri
     If sess is provided, use it instead of the module-level session."""
     if sess is None:
         sess = session
-    all_ids = set(md5_updates.keys()) | set(phash_updates.keys())
-    if not all_ids:
-        return
-    ids = list(all_ids)
-    for chunk_start in range(0, len(ids), 500):
-        chunk = ids[chunk_start:chunk_start + 500]
-        for img_id in chunk:
-            values = {}
-            if img_id in md5_updates:
-                values['content_md5'] = md5_updates[img_id]
-            if img_id in phash_updates:
-                values['phash'] = phash_updates[img_id]
-            if fingerprint_updates and img_id in fingerprint_updates:
-                values['md5_hash'] = fingerprint_updates[img_id]
-            if values:
-                sess.execute(
-                    update(Image)
-                    .where(Image.id == img_id)
-                    .values(**values)
-                )
+    # Group equal column sets for executemany, preserving any missing fields.
+    groups = {}
+    for img_id in md5_updates.keys() | phash_updates.keys():
+        values = {'id': img_id}
+        if img_id in md5_updates:
+            values['content_md5'] = md5_updates[img_id]
+        if img_id in phash_updates:
+            values['phash'] = phash_updates[img_id]
+        if fingerprint_updates and img_id in fingerprint_updates:
+            values['md5_hash'] = fingerprint_updates[img_id]
+        groups.setdefault(tuple(values), []).append(values)
+    for rows in groups.values():
+        for start in range(0, len(rows), 500):
+            sess.bulk_update_mappings(Image, rows[start:start + 500])
     sess.flush()
 
 
@@ -443,15 +438,14 @@ def _do_scan(root, root_id, full_scan, progress_callback, processed_offset=0,
         broken_cleaned = len(broken)
         session.flush()
 
-    walk = os.walk if root_recursive else _walk_nonrecursive
-
-    for dirpath, _, filenames in walk(root_path):
+    for dirpath, _, filenames in _walk_root(root_path, root_recursive):
         if is_cancelled and is_cancelled():
             raise ScanCancelled()
         folder_ctime = get_folder_ctime(dirpath)
 
         # Build directory-level index (replaces full-root indexed_map)
         dir_index = _build_dir_index(root_id, dirpath)
+        unchanged_ids = []
 
         for fname in filenames:
             ext = os.path.splitext(fname)[1].lower()
@@ -466,7 +460,7 @@ def _do_scan(root, root_id, full_scan, progress_callback, processed_offset=0,
 
             entry = dir_index.pop(full_path, None)
             if entry is not None:
-                img_id, img_barcode, img_md5, img_type = entry
+                img_id, img_barcode, img_md5, img_type = entry.id, entry.barcode, entry.md5_hash, entry.image_type
                 fp = file_fingerprint(full_path)
                 if not fp:
                     # File inaccessible — load ORM object and mark broken
@@ -477,29 +471,22 @@ def _do_scan(root, root_id, full_scan, progress_callback, processed_offset=0,
                         mark_affected(img.barcode)
                     continue
                 if fp == img_md5:
-                    # fingerprint 未变（文件大小 + mtime 均未变）
-                    # 检查是否需要补算 content_md5 / phash / thumbnail
-                    img = session.get(Image, img_id)
-                    if img:
-                        # A file can disappear and later return with the same
-                        # size/mtime fingerprint.  Keep the index usable once
-                        # the file is readable again, and rebuild versions only
-                        # when the status actually changes.
-                        if img.status == 'broken':
-                            img.status = 'active'
-                            mark_affected(img.barcode)
-                        img.last_scan_token = scan_token
-                        needs_hash = not img.content_md5 or not img.phash
-                        needs_thumb = not thumbnail_exists(img_id)
-                        if needs_hash or needs_thumb:
-                            thumb_jobs.append((img_id, full_path, None, img.barcode))
+                    if entry.status == 'broken':
+                        session.execute(update(Image).where(Image.id == img_id).values(
+                            status='active', last_scan_token=scan_token))
+                        mark_affected(img_barcode)
+                    else:
+                        unchanged_ids.append(img_id)
+                    if not entry.content_md5 or not entry.phash or not thumbnail_exists(img_id):
+                        thumb_jobs.append((img_id, full_path, None, img_barcode))
                     skipped += 1
                     continue
                 # fingerprint 已变 → 文件内容已变化，重新解析并更新
                 try:
                     new_size = os.path.getsize(full_path)
-                except OSError:
-                    continue
+                except OSError as exc:
+                    # A transient stat failure must not turn a listed file into a leftover.
+                    raise ScanTraversalError(f'无法读取图片大小 {full_path!r}，{exc}') from exc
                 reparsed = parse_filename(fname, fuzzy_type)
                 if reparsed:
                     # GTIN validation for re-parsed barcodes
@@ -592,6 +579,12 @@ def _do_scan(root, root_id, full_scan, progress_callback, processed_offset=0,
             mark_affected(parsed['barcode'])
             added += 1
 
+        # One update per chunk instead of a SELECT and an UPDATE per image.
+        for start in range(0, len(unchanged_ids), 500):
+            session.execute(update(Image).where(
+                Image.id.in_(unchanged_ids[start:start + 500])
+            ).values(last_scan_token=scan_token).execution_options(synchronize_session=False))
+
         # Release dir_index — memory freed for this directory
         del dir_index
 
@@ -619,59 +612,21 @@ def _do_scan(root, root_id, full_scan, progress_callback, processed_offset=0,
     if is_cancelled and is_cancelled():
         raise ScanCancelled()
 
-    # Handle leftover records not found on disk (via scan token)
-    # Query images that were NOT touched during this scan
-    # Includes: last_scan_token != scan_token OR last_scan_token IS NULL OR last_scan_token = ''
+    # No need to materialize all IDs or repeat the scan-token predicate.
     leftover_q = session.query(Image).filter(
         Image.scan_root_id == root_id,
-        (Image.last_scan_token != scan_token) |
-        (Image.last_scan_token == None) |
-        (Image.last_scan_token == '')
+        (Image.last_scan_token != scan_token) | Image.last_scan_token.is_(None),
     )
-    leftover_count = leftover_q.count()
-
-    if leftover_count > 0:
-        # Collect barcodes for version rebuild
-        leftover_barcodes = set(
-            bc for (bc,) in session.query(Image.barcode).filter(
-                Image.scan_root_id == root_id,
-                (Image.last_scan_token != scan_token) |
-                (Image.last_scan_token == None) |
-                (Image.last_scan_token == '')
-            ).all()
-        )
-        for barcode in leftover_barcodes:
-            mark_affected(barcode)
-
+    missing = leftover_q.with_entities(Image.barcode).distinct().all()
+    for (barcode,) in missing:
+        mark_affected(barcode)
+    leftover_count = 0
+    if missing:
         if full_scan:
-            # Batch-delete leftover records
-            leftover_ids = [
-                img_id for (img_id,) in session.query(Image.id).filter(
-                    Image.scan_root_id == root_id,
-                    (Image.last_scan_token != scan_token) |
-                    (Image.last_scan_token == None) |
-                    (Image.last_scan_token == '')
-                ).all()
-            ]
-            for chunk_start in range(0, len(leftover_ids), _LEFTOVER_BATCH_SIZE):
-                chunk = leftover_ids[chunk_start:chunk_start + _LEFTOVER_BATCH_SIZE]
-                session.query(Image).filter(Image.id.in_(chunk)).delete(synchronize_session='fetch')
+            leftover_count = leftover_q.delete(synchronize_session=False)
             broken_cleaned += leftover_count
         else:
-            # Batch-mark as broken
-            leftover_ids = [
-                img_id for (img_id,) in session.query(Image.id).filter(
-                    Image.scan_root_id == root_id,
-                    (Image.last_scan_token != scan_token) |
-                    (Image.last_scan_token == None) |
-                    (Image.last_scan_token == '')
-                ).all()
-            ]
-            for chunk_start in range(0, len(leftover_ids), _LEFTOVER_BATCH_SIZE):
-                chunk = leftover_ids[chunk_start:chunk_start + _LEFTOVER_BATCH_SIZE]
-                session.query(Image).filter(Image.id.in_(chunk)).update(
-                    {Image.status: 'broken'}, synchronize_session='fetch'
-                )
+            leftover_count = leftover_q.update({Image.status: 'broken'}, synchronize_session=False)
 
     # Single commit for all scan results (transaction consistency)
     commit_segment()
