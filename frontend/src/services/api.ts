@@ -81,7 +81,7 @@ export interface Paginated<T> {
 }
 
 export interface ImageListParams {
-  barcode?: string; barcode_exact?: string; image_type?: string; scan_root_id?: number;
+  barcode?: string; barcode_exact?: string; folder_ctime?: string; image_type?: string; scan_root_id?: number;
   page?: number; page_size?: number; sort?: string; order?: string;
 }
 
@@ -179,7 +179,23 @@ export const imageApi = {
     api.post<{ image_ids: number[]; barcode_counts: Record<string, number> }>('/barcodes/image-ids', { barcodes }).then(r => r.data),
 };
 
+interface ImageZone {
+  version: string;
+  default_version: string;
+  items: ImageRec[];
+  total: number;
+}
+
 export const barcodeApi = {
+  detail: (barcode: string, pageSize: number, versions: { main?: string; detail?: string }, signal: AbortSignal) =>
+    api.get<{ main: ImageZone; detail: ImageZone; versions: ImageVersion[] }>(
+      `/barcodes/${encodeURIComponent(barcode)}/detail`,
+      { params: { page_size: pageSize, ...versions }, signal },
+    ).then(r => r.data),
+  zoneIds: (barcode: string, type: string, version: string) =>
+    api.get<{ ids: number[] }>('/images', {
+      params: { barcode_exact: barcode, image_type: type, folder_ctime: version, ids_only: true },
+    }).then(r => r.data.ids),
   list: (params: BarcodeListParams) =>
     api.get<Paginated<BarcodeRec>>('/barcodes', { params }).then(r => r.data),
   deleteDuplicateImages: (barcode: string, folderCtime: string, imageType: string, deleteFile = false) =>
@@ -188,7 +204,8 @@ export const barcodeApi = {
 
 export const pendingApi = {
   count: () => api.get<{ count: number }>('/pending/count').then(r => r.data.count),
-  list: () => api.get<ImageRec[]>('/pending').then(r => r.data),
+  list: (page: number, pageSize: number) =>
+    api.get<Paginated<ImageRec>>('/pending', { params: { page, page_size: pageSize } }).then(r => r.data),
   confirm: (items: { id: number; image_type: string }[]) =>
     api.post('/pending/confirm', items).then(r => r.data),
   ignore: (id: number) => api.delete(`/pending/${id}`),
@@ -255,7 +272,7 @@ export interface LowVersionGroup {
   is_only_version: boolean;
   meets_threshold: boolean;
   threshold: number;
-  status_tag: 'will_delete' | 'keep_threshold' | 'keep_only' | 'keep_disabled';
+  status_tag: 'will_delete' | 'keep_threshold' | 'keep_only' | 'keep_latest' | 'keep_disabled';
 }
 
 interface BatchDeleteResult {
@@ -337,7 +354,7 @@ export interface LowVersionScanResultItem {
   meets_threshold: boolean;
   main_threshold: number;
   detail_threshold: number;
-  status_tag: 'will_delete' | 'keep_threshold' | 'keep_only' | 'keep_disabled';
+  status_tag: 'will_delete' | 'keep_threshold' | 'keep_only' | 'keep_latest' | 'keep_disabled';
   delete_status: 'pending' | 'deleted' | 'skipped' | 'failed';
   delete_message: string;
   deleted_at: string;
@@ -382,11 +399,17 @@ export interface DuplicateVersionGroup {
 
 export interface DuplicateVersionScanResults {
   groups: DuplicateVersionGroup[];
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
   summary: {
     total_groups: number;
     total_clean: number;
     total_keep: number;
     total_deleted: number;
+    total_pending: number;
+    snapshot: string;
   };
 }
 
@@ -438,17 +461,13 @@ export const taskApi = {
     }).then(r => r.data),
 
   // Async delete tasks
-  createBatchDeleteDuplicatesTask: (items: { barcode: string; image_type: string; folder_ctime: string }[], deleteFiles: boolean) =>
-    api.post<BatchTaskInfo>('/batch/delete-duplicates/tasks', { items, delete_files: deleteFiles }).then(r => r.data),
-  createBatchDeleteLowVersionsTask: (
-    items: { barcode: string; image_type: string; folder_ctime: string }[],
-    deleteFiles: boolean,
-    scanTaskId?: number | null,
-  ) =>
-    api.post<BatchTaskInfo>('/batch/delete-low-versions/tasks', {
-      items,
-      delete_files: deleteFiles,
-      scan_task_id: scanTaskId ?? undefined,
+  selectableIds: (kind: 'duplicate' | 'low-version', id: number) =>
+    api.get<{ ids: number[] }>(`/batch/${kind}-scan/tasks/${id}/results`, {
+      params: { ids_only: true },
+    }).then(r => r.data.ids),
+  deleteScanSelection: (kind: 'duplicates' | 'low-versions', scanTaskId: number, ids: number[], deleteFiles: boolean) =>
+    api.post<BatchTaskInfo>(`/batch/delete-${kind}/tasks`, {
+      scan_task_id: scanTaskId, result_ids: ids, delete_files: deleteFiles,
     }).then(r => r.data),
   createDeleteVersionTask: (versionId: number, deleteFiles: boolean) =>
     api.post<BatchTaskInfo>(`/versions/${versionId}/delete-task`, { delete_files: deleteFiles }).then(r => r.data),
@@ -462,8 +481,11 @@ export const taskApi = {
     api.get<BatchTaskInfo[]>('/batch/duplicate-version-scan/tasks').then(r => r.data),
   getDuplicateVersionScanTask: (taskId: number) =>
     api.get<BatchTaskInfo>(`/batch/duplicate-version-scan/tasks/${taskId}`).then(r => r.data),
-  getDuplicateVersionScanResults: (taskId: number) =>
-    api.get<DuplicateVersionScanResults>(`/batch/duplicate-version-scan/tasks/${taskId}/results`).then(r => r.data),
+  getDuplicateVersionScanResults: (taskId: number, page = 1, pageSize = 50) =>
+    api.get<DuplicateVersionScanResults>(
+      `/batch/duplicate-version-scan/tasks/${taskId}/results`,
+      { params: { page, page_size: pageSize } },
+    ).then(r => r.data),
   deleteDuplicateVersionScanTask: (taskId: number) =>
     api.delete(`/batch/duplicate-version-scan/tasks/${taskId}`).then(r => r.data),
   changeDuplicateVersionKeep: (taskId: number, groupId: number, folderCtime: string) =>
@@ -472,9 +494,9 @@ export const taskApi = {
     }).then(r => r.data),
 
   // Async duplicate version delete
-  createBatchDeleteDuplicateVersionsTask: (scanTaskId: number, resultIds: number[], deleteFiles: boolean = false) =>
+  createBatchDeleteDuplicateVersionsTask: (scanTaskId: number, deleteFiles: boolean, snapshot: string) =>
     api.post<BatchTaskInfo>('/batch/delete-duplicate-versions/tasks', {
-      scan_task_id: scanTaskId, result_ids: resultIds, delete_files: deleteFiles,
+      scan_task_id: scanTaskId, all_clean: true, delete_files: deleteFiles, snapshot,
     }).then(r => r.data),
 };
 

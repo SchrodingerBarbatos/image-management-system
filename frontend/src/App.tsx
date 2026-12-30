@@ -1,19 +1,25 @@
-import React, { Suspense, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { ConfigProvider, Spin, App as AntApp } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import { getAppTheme, ThemeMode } from './theme/theme';
 import AppShell, { ViewKey } from './shell/AppShell';
+import { CachedView } from './shell/CachedView';
 import LibraryView from './views/LibraryView';
 import { pendingApi } from './services/api';
 
-const ScanView = React.lazy(() => import('./views/ScanView'));
-const PendingView = React.lazy(() => import('./views/PendingView'));
-const BatchView = React.lazy(() => import('./views/BatchView'));
-const ExportView = React.lazy(() => import('./views/ExportView'));
-const LogsView = React.lazy(() => import('./views/LogsView'));
+const loadScan = () => import('./views/ScanView');
+const ScanView = React.lazy(loadScan);
+const loadPending = () => import('./views/PendingView');
+const PendingView = React.lazy(loadPending);
+const loadBatch = () => import('./views/BatchView');
+const BatchView = React.lazy(loadBatch);
+const loadExport = () => import('./views/ExportView');
+const ExportView = React.lazy(loadExport);
+const loadLogs = () => import('./views/LogsView');
+const LogsView = React.lazy(loadLogs);
 
 const ViewFallback: React.FC = () => (
-  <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 80 }}>
+  <div className="view" style={{ display: 'flex', justifyContent: 'center', paddingTop: 80 }}>
     <Spin />
   </div>
 );
@@ -35,8 +41,40 @@ const App: React.FC = () => {
   const [themeMode, setThemeMode] = useState<ThemeMode>(getInitialTheme);
   const [libraryRevision, setLibraryRevision] = useState(0);
 
+  // Prepare one common view per idle period. Opening a page always takes priority.
+  const [warmViews, setWarmViews] = useState(0);
+  useEffect(() => {
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+    if (connection?.saveData || !window.requestIdleCallback) return;
+    let idle: number | undefined;
+    let stopped = false;
+    const loaders = [loadScan, loadPending, loadBatch, loadExport, loadLogs];
+    const prepare = (index: number) => {
+      idle = window.requestIdleCallback(() => {
+        if (document.hidden) return;
+        loaders[index]().then(() => {
+          if (stopped) return;
+          // Only prefetch the settings module. Unmount the form on exit so
+          // unsaved credentials are never retained in an inactive page.
+          if (loaders[index] !== loadLogs) React.startTransition(() => setWarmViews(index + 1));
+          if (index + 1 < loaders.length) timer = window.setTimeout(() => prepare(index + 1), 150);
+        }).catch(() => { /* Keep the normal lazy import as a retry on demand. */ });
+      });
+    };
+    let timer = window.setTimeout(() => prepare(0), 650);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+    };
+  }, []);
+
+  const pendingRequest = useRef(0);
   const refreshPending = useCallback(() => {
-    pendingApi.count().then(setPendingCount).catch(() => {});
+    const id = ++pendingRequest.current;
+    return pendingApi.count().then(count => {
+      if (id === pendingRequest.current) setPendingCount(count);
+    }).catch(() => {});
   }, []);
 
   const refreshExternalData = useCallback(() => {
@@ -45,9 +83,23 @@ const App: React.FC = () => {
   }, [refreshPending]);
 
   useEffect(() => {
-    refreshPending();
-    const t = setInterval(refreshPending, PENDING_POLL_MS);
-    return () => clearInterval(t);
+    let timer: ReturnType<typeof setTimeout>;
+    let generation = 0;
+    const poll = async () => {
+      clearTimeout(timer);
+      const id = ++generation;
+      if (document.hidden) return;
+      await refreshPending();
+      if (id === generation) timer = setTimeout(poll, PENDING_POLL_MS);
+    };
+    void poll();
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      generation++;
+      pendingRequest.current++;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', poll);
+    };
   }, [refreshPending]);
 
   useEffect(() => {
@@ -71,30 +123,22 @@ const App: React.FC = () => {
           onThemeToggle={() => setThemeMode((mode) => (mode === 'light' ? 'dark' : 'light'))}
         >
           {/* 图库常驻保活：切换视图不丢失搜索/分页/选择状态 */}
-          <div className="view" style={active === 'library' ? undefined : { display: 'none' }}>
+          <div className="view" aria-hidden={active !== 'library'}>
             <LibraryView onDataChanged={refreshPending} refreshRevision={libraryRevision} />
           </div>
           <Suspense fallback={<ViewFallback />}>
-            {active === 'scan' && (
-              <div className="view">
-                <ScanView onScanComplete={refreshExternalData} />
-              </div>
-            )}
-            {active === 'pending' && (
-              <div className="view">
-                <PendingView onConfirmed={refreshExternalData} />
-              </div>
-            )}
-            {active === 'batch' && (
-              <div className="view">
-                <BatchView onCompleted={refreshExternalData} />
-              </div>
-            )}
-            {active === 'export' && (
-              <div className="view">
-                <ExportView />
-              </div>
-            )}
+            <CachedView active={active === 'scan'} warm={warmViews >= 1}>
+              <ScanView onScanComplete={refreshExternalData} />
+            </CachedView>
+            <CachedView active={active === 'pending'} warm={warmViews >= 2}>
+              <PendingView onConfirmed={refreshExternalData} />
+            </CachedView>
+            <CachedView active={active === 'batch'} warm={warmViews >= 3}>
+              <BatchView onCompleted={refreshExternalData} />
+            </CachedView>
+            <CachedView active={active === 'export'} warm={warmViews >= 4}>
+              <ExportView />
+            </CachedView>
             {active === 'logs' && (
               <div className="view">
                 <LogsView />

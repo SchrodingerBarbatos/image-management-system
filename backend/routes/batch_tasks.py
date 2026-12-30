@@ -1,10 +1,11 @@
+import hashlib
 import json, logging, datetime, os, re
 from collections import defaultdict
 from flask import Blueprint, request, jsonify
 from sqlalchemy.orm.exc import ObjectDeletedError
 
 _ISO_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$')
-from sqlalchemy import or_, func
+from sqlalchemy import or_, func, and_
 from models import (
     session, Image, ImageVersion, ScanRoot,
     BatchTask, DuplicateScanResult, LowVersionScanResult,
@@ -17,6 +18,7 @@ from routes.batch import (
     delete_images_with_validation,
     _delete_folder_images,
     _compute_folder_stats,
+    _live_versions, _protected_low_versions,
     _maybe_record_deleted_folder,
 )
 from routes._utils import (
@@ -163,9 +165,9 @@ def _run_duplicate_scan(task_id):
         finish_task(task_id, result_count=0)
         return
 
-    # Batch query stats using chunked OR
+    # Three parameters per folder, within older SQLite limits.
     keys = list(dup_map.keys())
-    chunk_size = 500
+    chunk_size = 300
     stats = {}
 
     for chunk_start in range(0, len(keys), chunk_size):
@@ -258,18 +260,10 @@ def _run_low_version_scan(task_id):
     update_task_progress(task_id, progress=0, total=total)
 
     # Compute folder stats
-    from routes.batch import _compute_folder_stats
     stats = _compute_folder_stats()
 
-    from collections import defaultdict
-    by_barcode_type = defaultdict(list)
-    for v in versions:
-        try:
-            by_barcode_type[(v.barcode, v.image_type)].append(v)
-        except ObjectDeletedError:
-            _log.warning("ImageVersion %d deleted during scan, skipping", v.id)
-            continue
-
+    by_barcode_type = _live_versions(versions, stats)
+    protected = _protected_low_versions(by_barcode_type, stats, main_threshold, detail_threshold)
     results = []
     for (barcode, image_type), vers in by_barcode_type.items():
         threshold = main_threshold if image_type == 'main' else detail_threshold
@@ -285,6 +279,8 @@ def _run_low_version_scan(task_id):
                     tag = 'keep_disabled'
                 elif total_versions == 1:
                     tag = 'keep_only'
+                elif (barcode, image_type, v.folder_ctime) in protected:
+                    tag = 'keep_latest'
                 elif count >= threshold:
                     tag = 'keep_threshold'
                 else:
@@ -301,10 +297,10 @@ def _run_low_version_scan(task_id):
                     is_latest=v.is_latest,
                     is_only_version=(total_versions == 1),
                     meets_threshold=(count >= threshold if threshold > 0 else False),
-                main_threshold=main_threshold,
-                detail_threshold=detail_threshold,
-                status_tag=tag,
-            ))
+                    main_threshold=main_threshold,
+                    detail_threshold=detail_threshold,
+                    status_tag=tag,
+                ))
             except ObjectDeletedError:
                 _log.warning("ImageVersion deleted during scan, skipping")
                 continue
@@ -476,6 +472,20 @@ register_handler('low_version_scan', _wrap_retry(_run_low_version_scan))
 
 # ---------- Async delete handlers ----------
 
+def _record_scan_outcome(sess, model, params, item, count, failures):
+    """Commit the scan row and its deletion in the same checkpoint."""
+    if not params.get('track_results') or not item.get('result_id'):
+        return
+    status = 'failed' if failures else 'deleted' if count else 'skipped'
+    sess.query(model).filter(
+        model.task_id == params['scan_task_id'], model.id == item['result_id'],
+    ).update({
+        'delete_status': status,
+        'delete_message': failures[0].get('reason', '') if failures else '',
+        'deleted_at': datetime.datetime.now().isoformat() if count else '',
+    }, synchronize_session=False)
+
+
 def _run_batch_delete_duplicates(task_id):
     """Background handler for batch_delete_duplicates tasks."""
     _log.info("Starting batch_delete_duplicates task %d", task_id)
@@ -541,6 +551,7 @@ def _run_batch_delete_duplicates(task_id):
     try:
         for i in range(start_index, total):
             item = items[i]
+            deleted_here, failed_items = 0, []
             key = (item['barcode'], item['image_type'], item['folder_ctime'])
             if key not in valid_duplicates:
                 skipped_count += 1
@@ -552,6 +563,7 @@ def _run_batch_delete_duplicates(task_id):
                     delete_files,
                     sess=sess,
                 )
+                deleted_here = count
                 total_deleted += count
                 # Track barcode even on partial file failure so version rebuild still runs
                 if count > 0 or failed_items:
@@ -560,6 +572,7 @@ def _run_batch_delete_duplicates(task_id):
                     failed_count += len(failed_items)
                     checkpoint_failures.extend(failed_items)
 
+            _record_scan_outcome(sess, DuplicateScanResult, params, item, deleted_here, failed_items)
             processed = i + 1
             checkpoint_due = (
                 processed == total
@@ -634,12 +647,21 @@ def _run_batch_delete_low_versions(task_id):
         finish_task(task_id, error_message=f'部分图片属于已禁用的扫描目录（{disabled_count}个）')
         return
 
-    # Re-validate eligibility
-    stats = _compute_folder_stats()
-    versions = sess.query(ImageVersion).all()
-    by_barcode_type = defaultdict(list)
-    for v in versions:
-        by_barcode_type[(v.barcode, v.image_type)].append(v)
+    # Revalidate only selected barcodes, including their other versions.
+    targets = sorted({item['barcode'] for item in items})
+    versions, stats = [], {}
+    for start in range(0, len(targets), 500):
+        chunk = targets[start:start + 500]
+        versions.extend(sess.query(ImageVersion).filter(ImageVersion.barcode.in_(chunk)).all())
+        rows = sess.query(
+            Image.barcode, Image.image_type, Image.folder_ctime, func.count(Image.id)
+        ).join(ScanRoot, Image.scan_root_id == ScanRoot.id).filter(
+            Image.barcode.in_(chunk), Image.status == 'active',
+            Image.confirmed.is_(True), ScanRoot.enabled.is_(True),
+        ).group_by(Image.barcode, Image.image_type, Image.folder_ctime)
+        stats.update({(bc, kind, ctime): (n, 0) for bc, kind, ctime, n in rows})
+    by_barcode_type = _live_versions(versions, stats)
+    protected = _protected_low_versions(by_barcode_type, stats, main_threshold, detail_threshold)
 
     affected_barcodes = {
         item['barcode'] for item in items[:start_index]
@@ -650,6 +672,7 @@ def _run_batch_delete_low_versions(task_id):
     try:
         for i in range(start_index, total):
             item = items[i]
+            deleted_here, failed_items = 0, []
             barcode, image_type, folder_ctime = item['barcode'], item['image_type'], item['folder_ctime']
             key = (barcode, image_type, folder_ctime)
             count, _ = stats.get(key, (0, 0))
@@ -657,7 +680,9 @@ def _run_batch_delete_low_versions(task_id):
             total_versions = len(by_barcode_type.get((barcode, image_type), []))
 
             # Validate: still qualifies for deletion
-            if count == 0 or threshold == 0 or total_versions <= 1 or count >= threshold:
+            if (count == 0 or threshold <= 0 or total_versions <= 1 or count >= threshold
+                    or key in protected or not any(v.folder_ctime == folder_ctime
+                                                 for v in by_barcode_type[(barcode, image_type)])):
                 skipped_count += 1
             else:
                 count, failed_items = _delete_folder_images(
@@ -667,6 +692,7 @@ def _run_batch_delete_low_versions(task_id):
                     delete_files,
                     sess=sess,
                 )
+                deleted_here = count
                 total_deleted += count
                 if count > 0 or failed_items:
                     affected_barcodes.add(barcode)
@@ -674,6 +700,7 @@ def _run_batch_delete_low_versions(task_id):
                     failed_count += len(failed_items)
                     checkpoint_failures.extend(failed_items)
 
+            _record_scan_outcome(sess, LowVersionScanResult, params, item, deleted_here, failed_items)
             processed = i + 1
             checkpoint_due = (
                 processed == total
@@ -814,19 +841,23 @@ def _run_batch_delete_images(task_id):
     ids = params.get('ids', [])
     delete_files = params.get('delete_files', False)
 
-    if not ids:
-        finish_task(task_id, error_message='No image IDs provided')
+    if not _valid_ids(ids):
+        finish_task(task_id, error_message='Image IDs must be positive integers')
         return
+    ids = list(dict.fromkeys(ids))
+    id_chunks = [ids[offset:offset + 500] for offset in range(0, len(ids), 500)]
 
     total = len(ids)
     update_task_progress(task_id, progress=0, total=total)
 
     # Reject if any IDs belong to disabled scan roots
-    disabled = sess.query(Image.id).join(
-        ScanRoot, Image.scan_root_id == ScanRoot.id
-    ).filter(
-        Image.id.in_(ids), ScanRoot.enabled == False
-    ).all()
+    disabled = []
+    for id_chunk in id_chunks:
+        disabled.extend(sess.query(Image.id).join(
+            ScanRoot, Image.scan_root_id == ScanRoot.id
+        ).filter(
+            Image.id.in_(id_chunk), ScanRoot.enabled == False
+        ).all())
     disabled_ids = {r[0] for r in disabled}
     if disabled_ids:
         finish_task(task_id, error_message=f'部分图片属于已禁用的扫描目录（{len(disabled_ids)}个）')
@@ -841,7 +872,9 @@ def _run_batch_delete_images(task_id):
     try:
         delete_db_ids = ids  # 默认删除所有传入 IDs 的索引（delete_files=False 时）
         if delete_files:
-            imgs = sess.query(Image).filter(Image.id.in_(ids)).all()
+            imgs = []
+            for id_chunk in id_chunks:
+                imgs.extend(sess.query(Image).filter(Image.id.in_(id_chunk)).all())
             scan_roots = {sr.id: sr.path for sr in sess.query(ScanRoot).all()}
             from routes.batch import validate_image_paths
             is_valid, error_msg = validate_image_paths(imgs, scan_roots)
@@ -861,10 +894,12 @@ def _run_batch_delete_images(task_id):
                     failed_count += 1
                     update_task_progress(task_id, failed_count=failed_count,
                         failed_item={'file': img.file_path, 'reason': reason or '删除失败'})
-                update_task_progress(task_id, progress=i + 1, current_item=img.barcode)
+                if (i + 1) % 25 == 0 or i + 1 == total:
+                    update_task_progress(task_id, progress=i + 1, current_item=img.barcode)
         else:
-            for i in range(total):
-                update_task_progress(task_id, progress=i + 1, current_item=f'image_id={ids[i]}')
+            update_task_progress(
+                task_id, progress=total, current_item=f'image_id={ids[-1]}'
+            )
 
         if not delete_db_ids:
             sess.commit()
@@ -872,16 +907,24 @@ def _run_batch_delete_images(task_id):
             _log.info("batch_delete_images task %d done: 0 images deleted", task_id)
             return
 
-        rows = sess.query(
-            Image.barcode, Image.image_type, Image.folder_ctime, Image.scan_root_id,
-        ).filter(Image.id.in_(delete_db_ids)).all()
+        rows = []
+        for id_chunk in (delete_db_ids[offset:offset + 500]
+                         for offset in range(0, len(delete_db_ids), 500)):
+            rows.extend(sess.query(
+                Image.barcode, Image.image_type, Image.folder_ctime, Image.scan_root_id,
+            ).filter(Image.id.in_(id_chunk)).all())
         barcodes = {r.barcode for r in rows} | barcodes
         if not delete_files:
             for r in rows:
                 key = (r.barcode, r.image_type, r.folder_ctime)
                 delete_db_folder_roots.setdefault(key, set()).add(r.scan_root_id)
 
-        deleted = sess.query(Image).filter(Image.id.in_(delete_db_ids)).delete(synchronize_session='fetch')
+        deleted = 0
+        for id_chunk in (delete_db_ids[offset:offset + 500]
+                         for offset in range(0, len(delete_db_ids), 500)):
+            deleted += sess.query(Image).filter(
+                Image.id.in_(id_chunk)
+            ).delete(synchronize_session=False)
         for (bc, it, ctime), root_ids in delete_db_folder_roots.items():
             _maybe_record_deleted_folder(sess, bc, it, ctime, root_ids)
         sess.commit()
@@ -889,12 +932,7 @@ def _run_batch_delete_images(task_id):
         version_failed = _rebuild_versions_safe(barcodes, sess, task_id)
         _finish_delete_task(task_id, deleted, failed_count, version_failed)
     except Exception:
-        try:
-            sess.rollback()
-        except Exception:
-            pass
-        version_failed = _rebuild_versions_safe(barcodes, sess, task_id)
-        _finish_delete_task(task_id, deleted, failed_count, version_failed)
+        sess.rollback()
         raise
 
     _log.info("batch_delete_images task %d done: deleted %d images", task_id, deleted)
@@ -914,6 +952,11 @@ def _run_duplicate_version_scan(task_id):
     sess = _get_thread_session()
 
     def _progress(current, total):
+        # Detection flushes missing image hashes. Release SQLite's write lock
+        # before the task engine writes progress on its separate connection.
+        # No result rows are staged until detection has finished.
+        if current:
+            sess.commit()
         update_task_progress(task_id, progress=current, total=total)
 
     groups = detect_duplicate_versions(sess, progress_callback=_progress)
@@ -971,7 +1014,7 @@ def _run_batch_delete_duplicate_versions(task_id):
     scan_task_id = params.get('scan_task_id')
     delete_files = params.get('delete_files', False)
 
-    if not result_ids or not scan_task_id:
+    if not _valid_ids(result_ids) or not scan_task_id:
         finish_task(task_id, error_message='result_ids and scan_task_id required')
         return
 
@@ -997,12 +1040,14 @@ def _run_batch_delete_duplicate_versions(task_id):
         current_item=task.current_item,
     )
 
-    # Execution-time full revalidation in one query
-    result_rows = sess.query(DuplicateVersionScanResult).filter(
-        DuplicateVersionScanResult.task_id == scan_task_id,
-        DuplicateVersionScanResult.id.in_(requested_ids),
-        DuplicateVersionScanResult.role == 'clean',
-    ).all()
+    # Revalidate in bounded chunks to stay below SQLite's parameter limit.
+    result_rows = []
+    for offset in range(0, len(requested_ids), 500):
+        result_rows.extend(sess.query(DuplicateVersionScanResult).filter(
+            DuplicateVersionScanResult.task_id == scan_task_id,
+            DuplicateVersionScanResult.id.in_(requested_ids[offset:offset + 500]),
+            DuplicateVersionScanResult.role == 'clean',
+        ).all())
     results_by_id = {r.id: r for r in result_rows}
     found_ids = set(results_by_id)
     invalid_ids = sorted(set(requested_ids) - found_ids)
@@ -1296,6 +1341,12 @@ def get_duplicate_scan_results(task_id):
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
 
+    if request.args.get('ids_only') == 'true':
+        rows = session.query(DuplicateScanResult.id).filter(
+            DuplicateScanResult.task_id == task_id, DuplicateScanResult.delete_status == 'pending',
+        )
+        return jsonify({'ids': [row.id for row in rows]})
+
     total = session.query(DuplicateScanResult).filter(
         DuplicateScanResult.task_id == task_id,
     ).count()
@@ -1335,16 +1386,17 @@ def delete_duplicate_scan_task(task_id):
     return jsonify(result)
 
 
+def _valid_ids(ids):
+    return isinstance(ids, list) and bool(ids) and all(
+        type(value) is int and 0 < value <= 2**63 - 1 for value in ids
+    )
+
+
 def _validate_result_ids(result_ids):
     """Validate that result_ids is a non-empty list of positive integers.
     Returns (None, error_response) on failure, or (list, None) on success."""
-    if not isinstance(result_ids, list):
+    if not _valid_ids(result_ids):
         return None, (jsonify({'error': 'result_ids must be a non-empty list of positive integers'}), 400)
-    if not result_ids:
-        return None, (jsonify({'error': 'result_ids must be a non-empty list of positive integers'}), 400)
-    for rid in result_ids:
-        if not isinstance(rid, int) or isinstance(rid, bool) or rid <= 0:
-            return None, (jsonify({'error': 'result_ids must be a non-empty list of positive integers'}), 400)
     return result_ids, None
 
 
@@ -1352,10 +1404,12 @@ def _check_result_id_consistency(requested_ids, result_model, task_id):
     """Query results by task_id + requested_ids, return (results, error_response).
     error_response is None if all IDs are valid, otherwise a (jsonify, 400) tuple."""
     requested_ids = list(dict.fromkeys(requested_ids))  # dedupe, preserve order
-    results = session.query(result_model).filter(
-        result_model.task_id == task_id,
-        result_model.id.in_(requested_ids),
-    ).all()
+    results = []
+    for offset in range(0, len(requested_ids), 500):
+        results.extend(session.query(result_model).filter(
+            result_model.task_id == task_id,
+            result_model.id.in_(requested_ids[offset:offset + 500]),
+        ).all())
     found_ids = {r.id for r in results}
     missing_ids = [rid for rid in requested_ids if rid not in found_ids]
     if missing_ids:
@@ -1469,7 +1523,7 @@ def create_low_version_scan():
 
     if not main_enabled and not detail_enabled:
         return jsonify({'error': '至少启用一项阈值'}), 400
-    if not isinstance(main_threshold, int) or not isinstance(detail_threshold, int):
+    if type(main_threshold) is not int or type(detail_threshold) is not int:
         return jsonify({'error': 'threshold must be integers'}), 400
     if main_threshold < 0 or detail_threshold < 0:
         return jsonify({'error': 'threshold must be >= 0'}), 400
@@ -1520,6 +1574,11 @@ def get_low_version_scan_results(task_id):
     q = session.query(LowVersionScanResult).filter(
         LowVersionScanResult.task_id == task_id,
     )
+    if request.args.get('ids_only') == 'true':
+        rows = q.with_entities(LowVersionScanResult.id).filter(
+            LowVersionScanResult.status_tag == 'will_delete', LowVersionScanResult.delete_status == 'pending',
+        )
+        return jsonify({'ids': [row.id for row in rows]})
     if status_tag:
         q = q.filter(LowVersionScanResult.status_tag == status_tag)
     if delete_status:
@@ -1621,17 +1680,14 @@ def delete_low_version_scan_results(task_id):
         detail_threshold = 0
 
     # Re-compute current state from live DB (not stale scan snapshot)
-    from routes.batch import _compute_folder_stats
     from scanner import validate_business_gtin
     stats = _compute_folder_stats()
     versions = [
         v for v in session.query(ImageVersion).all()
         if validate_business_gtin(v.barcode)[0]
     ]
-    from collections import defaultdict
-    by_barcode_type = defaultdict(list)
-    for v in versions:
-        by_barcode_type[(v.barcode, v.image_type)].append(v)
+    by_barcode_type = _live_versions(versions, stats)
+    protected = _protected_low_versions(by_barcode_type, stats, main_threshold, detail_threshold)
 
     # Check disabled scan roots using shared helper
     items = [{'barcode': r.barcode, 'image_type': r.image_type, 'folder_ctime': r.folder_ctime} for r in results]
@@ -1656,7 +1712,8 @@ def delete_low_version_scan_results(task_id):
             r.delete_message = '已无有效图片'
             skipped_count += 1
             continue
-        if threshold == 0 or total_versions <= 1 or count >= threshold:
+        if (threshold == 0 or total_versions <= 1 or count >= threshold or key in protected
+                or not any(v.folder_ctime == folder_ctime for v in by_barcode_type[(barcode, image_type)])):
             r.delete_status = 'skipped'
             r.delete_message = f'不符合删除条件（阈值={threshold}，版本数={total_versions}，图片数={count}）'
             skipped_count += 1
@@ -1689,35 +1746,62 @@ def delete_low_version_scan_results(task_id):
 
 # ---------- Async delete task routes ----------
 
+def _resolve_scan_items(data, model, task_type):
+    """Resolve result IDs on the server, retaining legacy explicit folder lists."""
+    if 'result_ids' not in data:
+        return data.get('items', []), None
+    ids, error = _validate_result_ids(data['result_ids'])
+    if error:
+        return None, error
+    task_id = data.get('scan_task_id')
+    if data.get('items') or not _valid_ids([task_id]):
+        return None, (jsonify({'error': '请指定唯一来源的扫描结果'}), 400)
+    task = session.get(BatchTask, task_id)
+    if not task or task.task_type != task_type or task.status not in ('done', 'partial_failed'):
+        return None, (jsonify({'error': '原扫描任务不可用'}), 409)
+    rows, error = _check_result_id_consistency(ids, model, task_id)
+    if error:
+        return None, error
+    if any(r.delete_status != 'pending' or getattr(r, 'status_tag', 'will_delete') != 'will_delete'
+           for r in rows):
+        return None, (jsonify({'error': '部分结果已处理或不符合条件，请刷新'}), 409)
+    return [{'result_id': r.id, 'barcode': r.barcode, 'image_type': r.image_type,
+             'folder_ctime': r.folder_ctime} for r in rows], None
+
+
 @batch_tasks_bp.route('/batch/delete-duplicates/tasks', methods=['POST'])
 def create_batch_delete_duplicates_task():
     """Create an async task to delete duplicate folders."""
     data, payload_error = _require_route_object()
     if payload_error:
         return payload_error
-    items = data.get('items', [])
+    items, error = _resolve_scan_items(data, DuplicateScanResult, 'duplicate_scan')
+    if error:
+        return error
     delete_files = data.get('delete_files', False)
 
     if not isinstance(delete_files, bool):
         return jsonify({'error': 'delete_files must be a boolean'}), 400
 
-    if not items:
+    if not isinstance(items, list) or not items:
         return jsonify({'error': 'items required'}), 400
 
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             return jsonify({'error': f'item {i}: must be an object'}), 400
-        if not item.get('barcode') or not item.get('image_type') or not item.get('folder_ctime'):
+        if not isinstance(item.get('barcode'), str) or not item['barcode'] or not item.get('image_type') or not item.get('folder_ctime'):
             return jsonify({'error': f'item {i}: barcode, image_type, folder_ctime required'}), 400
         if item['image_type'] not in ('main', 'detail'):
             return jsonify({'error': f'item {i}: image_type must be main or detail'}), 400
-        if not _ISO_RE.match(item['folder_ctime']):
+        if not isinstance(item['folder_ctime'], str) or not _ISO_RE.match(item['folder_ctime']):
             return jsonify({'error': f'item {i}: folder_ctime must be ISO8601 format'}), 400
 
     params = {
         'items': items,
         'delete_files': delete_files,
     }
+    if 'result_ids' in data:
+        params.update(scan_task_id=data['scan_task_id'], track_results=True)
     from task_engine import create_task
     task_dict, is_new = create_task('batch_delete_duplicates', params=params)
     code = 201 if is_new else 200
@@ -1735,7 +1819,9 @@ def create_batch_delete_low_versions_task():
     data, payload_error = _require_route_object()
     if payload_error:
         return payload_error
-    items = data.get('items', [])
+    items, error = _resolve_scan_items(data, LowVersionScanResult, 'low_version_scan')
+    if error:
+        return error
     delete_files = data.get('delete_files', False)
     main_threshold = data.get('main_threshold', 0)
     detail_threshold = data.get('detail_threshold', 0)
@@ -1744,12 +1830,12 @@ def create_batch_delete_low_versions_task():
     if not isinstance(delete_files, bool):
         return jsonify({'error': 'delete_files must be a boolean'}), 400
 
-    if not items:
+    if not isinstance(items, list) or not items:
         return jsonify({'error': 'items required'}), 400
 
     # Prefer thresholds from the scan task that produced the selection
     if scan_task_id is not None:
-        if not isinstance(scan_task_id, int) or scan_task_id < 1:
+        if not _valid_ids([scan_task_id]):
             return jsonify({'error': 'scan_task_id must be a positive integer'}), 400
         scan_task = session.get(BatchTask, scan_task_id)
         if not scan_task:
@@ -1770,17 +1856,17 @@ def create_batch_delete_low_versions_task():
         if scan_params.get('detail_enabled') is False:
             detail_threshold = 0
 
-    if not isinstance(main_threshold, int) or not isinstance(detail_threshold, int):
+    if type(main_threshold) is not int or type(detail_threshold) is not int:
         return jsonify({'error': 'main_threshold and detail_threshold must be integers'}), 400
 
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             return jsonify({'error': f'item {i}: must be an object'}), 400
-        if not item.get('barcode') or not item.get('image_type') or not item.get('folder_ctime'):
+        if not isinstance(item.get('barcode'), str) or not item['barcode'] or not item.get('image_type') or not item.get('folder_ctime'):
             return jsonify({'error': f'item {i}: barcode, image_type, folder_ctime required'}), 400
         if item['image_type'] not in ('main', 'detail'):
             return jsonify({'error': f'item {i}: image_type must be main or detail'}), 400
-        if not _ISO_RE.match(item['folder_ctime']):
+        if not isinstance(item['folder_ctime'], str) or not _ISO_RE.match(item['folder_ctime']):
             return jsonify({'error': f'item {i}: folder_ctime must be ISO8601 format'}), 400
 
     params = {
@@ -1790,6 +1876,8 @@ def create_batch_delete_low_versions_task():
         'detail_threshold': detail_threshold,
         'scan_task_id': scan_task_id,
     }
+    if 'result_ids' in data:
+        params.update(scan_task_id=data['scan_task_id'], track_results=True)
     from task_engine import create_task
     task_dict, is_new = create_task('batch_delete_low_versions', params=params)
     code = 201 if is_new else 200
@@ -1833,8 +1921,9 @@ def create_batch_delete_images_task():
     if not isinstance(delete_files, bool):
         return jsonify({'error': 'delete_files must be a boolean'}), 400
 
-    if not ids:
-        return jsonify({'error': 'ids required'}), 400
+    if not _valid_ids(ids):
+        return jsonify({'error': 'ids must be a non-empty list of positive integers'}), 400
+    ids = list(dict.fromkeys(ids))
 
     params = {
         'ids': ids,
@@ -1885,14 +1974,46 @@ def delete_duplicate_version_scan_task(task_id):
 
 @batch_tasks_bp.route('/batch/duplicate-version-scan/tasks/<int:task_id>/results', methods=['GET'])
 def get_duplicate_version_scan_results(task_id):
-    """Get duplicate version scan results, grouped by group_id."""
+    """Get a page of duplicate version groups and task-wide summary counts."""
     task = session.get(BatchTask, task_id)
     if not task:
         return jsonify({'error': 'not found'}), 404
 
-    # Load all results for this task
+    try:
+        page, page_size = parse_pagination(default_page_size=50, max_page_size=200)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+
+    base_query = session.query(DuplicateVersionScanResult).filter(
+        DuplicateVersionScanResult.task_id == task_id,
+    )
+    # Aggregate in one pass. A compact snapshot prevents a stale confirmation
+    # from deleting a different set after another client changes the keeper.
+    result = DuplicateVersionScanResult
+    ordered = base_query.with_entities(
+        result.id, result.group_id, result.role, result.delete_status
+    ).order_by(result.id).subquery().c
+    pending = and_(ordered.role == 'clean', ordered.delete_status == 'pending')
+    total_groups, total_clean, total_keep, total_deleted, total_pending, ids = session.query(
+        func.count(func.distinct(ordered.group_id)),
+        func.count().filter(ordered.role == 'clean'),
+        func.count().filter(ordered.role.in_(('keep', 'user_selected'))),
+        func.count().filter(ordered.delete_status == 'deleted'),
+        func.count().filter(pending),
+        func.group_concat(ordered.id).filter(pending),
+    ).one()
+    snapshot = hashlib.sha256((ids or '').encode()).hexdigest()
+
+    group_ids = [row[0] for row in base_query.with_entities(
+        DuplicateVersionScanResult.group_id
+    ).distinct().order_by(DuplicateVersionScanResult.group_id).offset(
+        (page - 1) * page_size
+    ).limit(page_size).all()]
+
+    # Fetch only members belonging to the visible groups.
     results = session.query(DuplicateVersionScanResult).filter(
         DuplicateVersionScanResult.task_id == task_id,
+        DuplicateVersionScanResult.group_id.in_(group_ids),
     ).order_by(DuplicateVersionScanResult.group_id, DuplicateVersionScanResult.id).all()
 
     # Group by group_id
@@ -1925,21 +2046,29 @@ def get_duplicate_version_scan_results(task_id):
             } for m in members],
         })
 
-    # Summary
-    total_groups = len(groups)
-    total_clean = sum(1 for g in groups for m in g['members'] if m['role'] == 'clean')
-    total_keep = sum(1 for g in groups for m in g['members'] if m['role'] in ('keep', 'user_selected'))
-    total_deleted = sum(1 for g in groups for m in g['members'] if m['delete_status'] == 'deleted')
-
     return jsonify({
         'groups': groups,
+        'page': page,
+        'page_size': page_size,
+        'total': total_groups,
+        'total_pages': (total_groups + page_size - 1) // page_size,
         'summary': {
             'total_groups': total_groups,
             'total_clean': total_clean,
             'total_keep': total_keep,
             'total_deleted': total_deleted,
+            'total_pending': total_pending,
+            'snapshot': snapshot,
         },
     })
+
+
+def _cleanup_active(scan_task_id):
+    active = session.query(BatchTask.params_json).filter(
+        BatchTask.task_type == 'batch_delete_duplicate_versions',
+        BatchTask.status.in_(('queued', 'running')),
+    )
+    return any(json.loads(params).get('scan_task_id') == scan_task_id for (params,) in active)
 
 
 @batch_tasks_bp.route('/batch/duplicate-version-scan/tasks/<int:task_id>/change-keep', methods=['POST'])
@@ -1972,6 +2101,11 @@ def change_keep_version(task_id):
     if not new_keep:
         return jsonify({'error': 'folder_ctime not found in group'}), 404
 
+    if new_keep.delete_status != 'pending':
+        return jsonify({'error': '无法保留已经处理的版本，请重新扫描'}), 409
+    if _cleanup_active(task_id):
+        return jsonify({'error': '该扫描结果正在清理，请等待完成'}), 409
+
     # Update roles
     for m in members:
         if m.folder_ctime == new_keep_ctime:
@@ -1998,45 +2132,61 @@ def create_batch_delete_duplicate_versions_task():
         return payload_error
     scan_task_id = data.get('scan_task_id')
     result_ids = data.get('result_ids', [])
+    all_clean = data.get('all_clean', False)
     delete_files = data.get('delete_files', False)
-    if not isinstance(delete_files, bool):
-        return jsonify({'error': 'delete_files must be a boolean'}), 400
+    if not isinstance(delete_files, bool) or not isinstance(all_clean, bool):
+        return jsonify({'error': 'delete_files and all_clean must be booleans'}), 400
 
-    if not scan_task_id or not isinstance(scan_task_id, int) or scan_task_id < 1:
+    if not _valid_ids([scan_task_id]):
         return jsonify({'error': 'scan_task_id required'}), 400
 
-    result_ids, err = _validate_result_ids(result_ids)
-    if err:
-        return err
+    if all_clean:
+        if result_ids not in ([], None):
+            return jsonify({'error': 'result_ids must be empty when all_clean is true'}), 400
+        result_ids = []
+    else:
+        result_ids, err = _validate_result_ids(result_ids)
+        if err:
+            return err
 
-    # Deduplicate while preserving order
-    seen = set()
-    unique_ids = []
-    for rid in result_ids:
-        if rid not in seen:
-            seen.add(rid)
-            unique_ids.append(rid)
-    result_ids = unique_ids
-
+    result_ids = list(dict.fromkeys(result_ids))
     scan_task = session.get(BatchTask, scan_task_id)
     if not scan_task:
         return jsonify({'error': 'scan_task_id not found'}), 404
     if scan_task.task_type != 'duplicate_version_scan':
         return jsonify({'error': 'scan_task_id is not a duplicate_version_scan task'}), 400
 
-    # Full precheck: requested set must equal clean results under this scan task
-    rows = session.query(DuplicateVersionScanResult).filter(
-        DuplicateVersionScanResult.task_id == scan_task_id,
-        DuplicateVersionScanResult.id.in_(result_ids),
-        DuplicateVersionScanResult.role == 'clean',
-    ).all()
-    found_ids = {r.id for r in rows}
-    missing = [rid for rid in result_ids if rid not in found_ids]
-    if missing:
-        return jsonify({
-            'error': 'result_ids 中包含无效/非 clean/不属于该扫描任务的 ID，已整批拒绝',
-            'invalid_ids': missing,
-        }), 400
+    if all_clean:
+        if scan_task.status not in ('done', 'partial_failed') or _cleanup_active(scan_task_id):
+            return jsonify({'error': '任务尚未完成或正在清理，请稍后刷新'}), 409
+        result_ids = [row[0] for row in session.query(
+            DuplicateVersionScanResult.id
+        ).filter(
+            DuplicateVersionScanResult.task_id == scan_task_id,
+            DuplicateVersionScanResult.role == 'clean',
+            DuplicateVersionScanResult.delete_status == 'pending',
+        ).order_by(DuplicateVersionScanResult.id).all()]
+        if 'snapshot' in data:
+            current = hashlib.sha256(','.join(map(str, result_ids)).encode()).hexdigest()
+            if data['snapshot'] != current:
+                return jsonify({'error': '待清理版本已变化，请刷新后重新确认'}), 409
+    else:
+        rows = []
+        for offset in range(0, len(result_ids), 500):
+            rows.extend(session.query(DuplicateVersionScanResult).filter(
+                DuplicateVersionScanResult.task_id == scan_task_id,
+                DuplicateVersionScanResult.id.in_(result_ids[offset:offset + 500]),
+                DuplicateVersionScanResult.role == 'clean',
+            ).all())
+        found_ids = {r.id for r in rows}
+        missing = [rid for rid in result_ids if rid not in found_ids]
+        if missing:
+            return jsonify({
+                'error': 'result_ids 中包含无效/非 clean/不属于该扫描任务的 ID，已整批拒绝',
+                'invalid_ids': missing,
+            }), 400
+    if not result_ids:
+        return jsonify({'error': '没有待清理的重复版本'}), 400
 
     params = {
         'scan_task_id': scan_task_id,

@@ -16,11 +16,12 @@ export const LightBar: React.FC<LightBarProps> = ({ value, state = 'active' }) =
   const p = Math.max(0, Math.min(1, value ?? 0));
   const cls = state === 'done' ? ' done' : state === 'error' ? ' error' : '';
   return (
-    <div className="lbar">
+    <div className="lbar" role="progressbar" aria-label="任务进度"
+      aria-valuenow={value === undefined ? undefined : Math.round(p * 100)}>
       {value !== undefined && (
         <div className={`lbar-fill${cls}`} style={{ transform: `scaleX(${p})` }} />
       )}
-      {state === 'active' && <div className="lbar-beam" />}
+      {state === 'active' && value === undefined && <div className="lbar-beam" />}
     </div>
   );
 };

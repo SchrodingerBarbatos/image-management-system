@@ -60,16 +60,31 @@ const AppShell: React.FC<AppShellProps> = ({
   children,
 }) => {
   const meta = VIEW_META[active];
+  const outlet = React.useRef<HTMLElement>(null);
+  React.useEffect(() => {
+    const node = outlet.current!;
+    // A pointer can switch back before the old page is discarded. End that
+    // grace period before the browser computes the keyboard focus order.
+    const keyboard = () => { node.dataset.keyboard = ''; };
+    const pointer = () => { delete node.dataset.keyboard; };
+    document.addEventListener('keydown', keyboard, true);
+    document.addEventListener('pointerdown', pointer, true);
+    return () => {
+      document.removeEventListener('keydown', keyboard, true);
+      document.removeEventListener('pointerdown', pointer, true);
+    };
+  }, []);
   return (
     <div className="app-shell">
       <nav className="nav-rail">
         <div className="nav-logo">
           <LogoMark />
         </div>
-        <div className="nav-items">
+        <div className="nav-items" style={{ '--active': NAV_ITEMS.findIndex(item => item.key === active) } as React.CSSProperties}>
           {NAV_ITEMS.map((item) => (
             <button
               key={item.key}
+              aria-current={active === item.key ? 'page' : undefined}
               className={`nav-item${active === item.key ? ' on' : ''}`}
               onClick={() => onNavigate(item.key)}
             >
@@ -114,7 +129,9 @@ const AppShell: React.FC<AppShellProps> = ({
             </button>
           </div>
         </header>
-        <main className="view-outlet">{children}</main>
+        <main ref={outlet} className="view-outlet" onFocusCapture={event => {
+          if (event.target.closest('.view[aria-hidden="true"]')) event.target.blur();
+        }}>{children}</main>
       </div>
     </div>
   );

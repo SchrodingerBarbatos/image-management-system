@@ -3,6 +3,7 @@ import { Upload, Button, Select, App, Table, Popconfirm } from 'antd';
 import { UploadOutlined, DownloadOutlined, CheckOutlined } from '@ant-design/icons';
 import { exportApi } from '../services/api';
 import { Seg, LightBar } from '../components/ui';
+import { useViewReturn } from '../shell/CachedView';
 
 const MAX_POLLING_RETRIES = 150; // 150 * 2s = 5min
 
@@ -39,10 +40,20 @@ const ExportView: React.FC = () => {
     return clearTimer;
   }, []);
 
+  const historyRequest = useRef(0);
+  const refreshHistory = () => {
+    if (tab !== 'history') return;
+    const id = ++historyRequest.current;
+    exportApi.listTasks().then(tasks => {
+      if (id === historyRequest.current) setTaskList(tasks);
+    }).catch(() => {
+      if (id === historyRequest.current) message.error('加载失败');
+    });
+  };
+  useViewReturn(refreshHistory);
   useEffect(() => {
-    if (tab === 'history') {
-      exportApi.listTasks().then(setTaskList).catch(() => message.error('加载失败'));
-    }
+    refreshHistory();
+    return () => { historyRequest.current++; };
   }, [tab]);
 
   const startPolling = (tid: number) => {
@@ -147,6 +158,7 @@ const ExportView: React.FC = () => {
   const handleDeleteTask = async (tid: number) => {
     try {
       await exportApi.deleteTask(tid);
+      historyRequest.current++;
       setTaskList(prev => prev.filter(t => t.id !== tid));
       message.success('已删除');
     } catch { message.error('删除失败'); }
@@ -335,4 +347,4 @@ const ExportView: React.FC = () => {
   );
 };
 
-export default ExportView;
+export default React.memo(ExportView);

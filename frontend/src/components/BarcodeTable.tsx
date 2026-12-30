@@ -48,14 +48,25 @@ const columns: ColumnsType<BarcodeRec> = [
   },
 ];
 
-const BarcodeTable: React.FC<Props> = ({
+// Highlight changes only need to reach the row wrappers, not the table cells.
+const ActiveBarcode = React.createContext<string | null>(null);
+type RowProps = React.ComponentPropsWithoutRef<'tr'> & { 'data-row-key'?: string };
+const BarcodeRow = React.forwardRef<HTMLTableRowElement, RowProps>(({ className, ...props }, ref) => {
+  const active = React.useContext(ActiveBarcode);
+  const selected = active === props['data-row-key'];
+  return <tr {...props} ref={ref} className={`${className || ''}${selected ? ' row-active' : ''}`} />;
+});
+const components = { body: { row: BarcodeRow } };
+
+const BarcodeRows = React.memo(({
   barcodes, loading, total, page, pageSize,
-  selectedBarcode, selectedBarcodes, onSelectionChange,
+  selectedBarcodes, onSelectionChange,
   onRowClick, onPageChange, onSortChange,
-}) => {
+}: Omit<Props, 'selectedBarcode'>) => {
   return (
     <Table<BarcodeRec>
       rowKey="barcode"
+      components={components}
       columns={columns}
       dataSource={barcodes}
       loading={loading}
@@ -67,14 +78,16 @@ const BarcodeTable: React.FC<Props> = ({
       }}
       onRow={(record) => ({
         onClick: () => onRowClick(record.barcode),
-        className: `clickable${record.barcode === selectedBarcode ? ' row-active' : ''}`,
+        className: 'clickable',
       })}
       pagination={{
         current: page, pageSize, total, showSizeChanger: true,
         onChange: onPageChange, showTotal: (t) => `共 ${t} 条码`,
       }}
-      onChange={(_pagination, _filters, sorter) => {
-        if (!Array.isArray(sorter) && sorter.column) {
+      onChange={(_pagination, _filters, sorter, extra) => {
+        if (extra.action !== 'sort' || Array.isArray(sorter)) return;
+        if (!sorter.order) onSortChange('barcode', 'asc');
+        else if (sorter.column) {
           const field = sorter.field as string;
           const order = sorter.order === 'ascend' ? 'asc' : 'desc';
           onSortChange(field, order);
@@ -83,6 +96,12 @@ const BarcodeTable: React.FC<Props> = ({
       scroll={{ y: 'calc(100vh - 272px)' }}
     />
   );
-};
+});
 
-export default BarcodeTable;
+const BarcodeTable = ({ selectedBarcode, ...props }: Props) => (
+  <ActiveBarcode.Provider value={selectedBarcode}>
+    <BarcodeRows {...props} />
+  </ActiveBarcode.Provider>
+);
+
+export default React.memo(BarcodeTable);

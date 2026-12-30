@@ -1,3 +1,4 @@
+import { useViewOpened, useViewReturn } from '../shell/CachedView';
 import React, { useState, useEffect, useRef } from 'react';
 import { Table, Button, Input, Switch, Select, Popconfirm, App, Tag } from 'antd';
 import {
@@ -22,11 +23,12 @@ const ScanView: React.FC<Props> = ({ onScanComplete }) => {
   const { message } = App.useApp();
   const [tab, setTab] = useState<TabKey>('roots');
   const [roots, setRoots] = useState<ScanRoot[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [scanJobId, setScanJobId] = useState<string | null>(null);
   const [scanProgress, setScanProgress] = useState<ScanJobStatus | null>(null);
-  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollingRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const generationRef = useRef(0);
   const [showAdd, setShowAdd] = useState(false);
   const [path, setPath] = useState('');
   const [recursive, setRecursive] = useState(true);
@@ -41,31 +43,48 @@ const ScanView: React.FC<Props> = ({ onScanComplete }) => {
   const [history, setHistory] = useState<ScanHistoryRecord[]>([]);
   const [historyLoaded, setHistoryLoaded] = useState(false);
 
+  const rootsRequest = useRef(0);
   const fetchRoots = () => {
+    const request = ++rootsRequest.current;
     setLoading(true);
-    scanRootApi.list().then(setRoots).finally(() => setLoading(false));
+    scanRootApi.list().then(data => {
+      if (request !== rootsRequest.current) return;
+      setRoots(data);
+      setSelectedRowKeys(keys => keys.filter(key => data.some(root => root.id === key)));
+    }).catch(() => {
+      if (request === rootsRequest.current) message.error('加载扫描目录失败');
+    }).finally(() => {
+      if (request === rootsRequest.current) setLoading(false);
+    });
   };
 
   const clearPolling = () => {
+    generationRef.current++;
     if (pollingRef.current) {
-      clearInterval(pollingRef.current);
+      clearTimeout(pollingRef.current);
       pollingRef.current = null;
     }
   };
 
   const startPolling = (jobId: string) => {
     clearPolling();
-    pollingRef.current = setInterval(async () => {
+    const generation = generationRef.current;
+    const poll = async () => {
       try {
         const status = await scanApi.getStatus(jobId);
+        if (generation !== generationRef.current) return;
         setScanProgress(status);
+        if (['done', 'cancelled', 'error'].includes(status.status)) {
+          setLogsLoaded(false);
+          setHistoryLoaded(false);
+          onScanComplete();
+        }
         if (status.status === 'done') {
           clearPolling();
           setScanning(false);
           setScanJobId(null);
           const elapsed = status.elapsed_seconds ? `，耗时 ${fmtEta(status.elapsed_seconds)}` : '';
           message.success(`扫描完成: 新增 ${status.added}, 跳过 ${status.skipped}${elapsed}`);
-          onScanComplete();
         } else if (status.status === 'cancelled') {
           clearPolling();
           setScanning(false);
@@ -78,27 +97,37 @@ const ScanView: React.FC<Props> = ({ onScanComplete }) => {
           message.error(`扫描失败: ${status.error || '未知错误'}`);
         }
       } catch {
-        // API error, try again next poll
+        // Retry transient failures without overlapping the previous request.
       }
-    }, 1500);
+      if (generation === generationRef.current) pollingRef.current = setTimeout(poll, 1500);
+    };
+    pollingRef.current = setTimeout(poll, 1000);
   };
 
-  // 挂载时加载目录并恢复进行中的扫描（页面刷新 / 切换视图后回来）
-  useEffect(() => {
+  const refreshScan = () => {
     fetchRoots();
+    setLogsLoaded(false);
+    setHistoryLoaded(false);
+    if (scanning) return;
+    const generation = generationRef.current;
     scanApi.getActive().then(job => {
-      if (job && job.status === 'running') {
-        setScanning(true);
-        setScanJobId(job.job_id);
-        setScanProgress(job);
-        startPolling(job.job_id);
-      }
-    }).catch(err => {
-      console.warn('无法恢复扫描进度:', err);
-    });
-    return () => clearPolling();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+      if (generation !== generationRef.current || job?.status !== 'running') return;
+      setScanning(true);
+      setScanJobId(job.job_id);
+      setScanProgress(job);
+      startPolling(job.job_id);
+    }).catch(() => message.error('无法恢复扫描进度'));
+  };
+  useViewReturn(refreshScan);
+  const opened = useViewOpened();
+  useEffect(() => {
+    if (!opened) return;
+    refreshScan();
+    return () => {
+      rootsRequest.current++;
+      clearPolling();
+    };
+  }, [opened]);
 
   // 切到日志 / 记录页签时按需加载
   useEffect(() => {
@@ -157,6 +186,9 @@ const ScanView: React.FC<Props> = ({ onScanComplete }) => {
       message.warning('请先勾选要扫描的目录');
       return;
     }
+    clearPolling();
+    const generation = generationRef.current;
+    setScanning(true);
     const rootIds = selectedRowKeys as number[];
     let effectiveMode = scanMode;
 
@@ -179,13 +211,14 @@ const ScanView: React.FC<Props> = ({ onScanComplete }) => {
       }
     }
 
-    setScanning(true);
+    if (generation !== generationRef.current) return;
     setScanProgress(null);
     try {
       const result = await scanApi.trigger({
         root_ids: rootIds,
         scan_mode: effectiveMode,
       });
+      if (generation !== generationRef.current) return;
       if (result.job_id) {
         setScanJobId(result.job_id);
         startPolling(result.job_id);
@@ -431,7 +464,9 @@ const ScanView: React.FC<Props> = ({ onScanComplete }) => {
           )}
 
           <div className="panel">
-            <Table
+            {loading && !roots.length ? (
+              <div className="panel-pad hint" role="status">正在加载扫描目录…</div>
+            ) : <Table
               rowKey="id"
               columns={columns}
               dataSource={roots}
@@ -439,7 +474,7 @@ const ScanView: React.FC<Props> = ({ onScanComplete }) => {
               size="small"
               rowSelection={{ selectedRowKeys, onChange: (keys) => setSelectedRowKeys(keys) }}
               pagination={false}
-            />
+            />}
           </div>
         </>
       )}
@@ -501,4 +536,4 @@ const ScanView: React.FC<Props> = ({ onScanComplete }) => {
   );
 };
 
-export default ScanView;
+export default React.memo(ScanView);

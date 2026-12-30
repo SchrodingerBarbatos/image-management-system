@@ -144,7 +144,7 @@ def _check_disabled_scan_roots(items, sess=None):
     # Build OR conditions for (barcode, image_type, folder_ctime)
     # Chunked to stay under SQLite expression depth limit of ~1000
     disabled_count = 0
-    chunk_size = 500
+    chunk_size = 300
     for chunk_start in range(0, len(items), chunk_size):
         chunk = items[chunk_start:chunk_start + chunk_size]
         conditions = []
@@ -256,6 +256,29 @@ def _build_image_stats_query():
     ).group_by(Image.barcode, Image.image_type, Image.folder_ctime)
 
 
+def _live_versions(versions, stats):
+    # A stale version row (missing files or disabled root) cannot serve as the keeper.
+    grouped = defaultdict(list)
+    for v in versions:
+        key = (v.barcode, v.image_type, v.folder_ctime)
+        if stats.get(key, (0, 0))[0]:
+            grouped[key[:2]].append(v)
+    return grouped
+
+
+def _protected_low_versions(grouped, stats, main_threshold, detail_threshold):
+    """Keep the most recent version if the threshold would remove every version."""
+    protected = set()
+    for (barcode, kind), versions in grouped.items():
+        threshold = main_threshold if kind == 'main' else detail_threshold
+        if not threshold or len(versions) < 2:
+            continue
+        if all(stats.get((barcode, kind, v.folder_ctime), (0, 0))[0] < threshold for v in versions):
+            latest = max(versions, key=lambda v: (bool(v.is_latest), v.folder_ctime))
+            protected.add((barcode, kind, latest.folder_ctime))
+    return protected
+
+
 def _compute_folder_stats():
     """Return {(barcode, image_type, folder_ctime): (count, total_size)}
     for all active+confirmed images in enabled scan roots."""
@@ -297,7 +320,7 @@ def list_duplicates():
     # Batch query: chunked GROUP BY to avoid N+1 queries.
     # SQLite expression-tree depth is limited, so split into chunks of 500 ORs.
     keys = list(dup_map.keys())
-    chunk_size = 500
+    chunk_size = 300
     stats = {}  # (barcode, image_type, folder_ctime) -> (count, total_size)
 
     for chunk_start in range(0, len(keys), chunk_size):
@@ -359,11 +382,11 @@ def delete_duplicates():
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             return jsonify({'error': f'item {i}: must be an object'}), 400
-        if not item.get('barcode') or not item.get('image_type') or not item.get('folder_ctime'):
+        if not isinstance(item.get('barcode'), str) or not item['barcode'] or not item.get('image_type') or not item.get('folder_ctime'):
             return jsonify({'error': f'item {i}: barcode, image_type, folder_ctime required'}), 400
         if item['image_type'] not in ('main', 'detail'):
             return jsonify({'error': f'item {i}: image_type must be main or detail'}), 400
-        if not _ISO_RE.match(item['folder_ctime']):
+        if not isinstance(item['folder_ctime'], str) or not _ISO_RE.match(item['folder_ctime']):
             return jsonify({'error': f'item {i}: folder_ctime must be ISO8601 format'}), 400
 
     # Reject if any images belong to disabled scan roots
@@ -453,10 +476,9 @@ def list_low_versions():
     stats = _compute_folder_stats()
 
     # Group by (barcode, image_type)
-    by_barcode_type = defaultdict(list)
-    for v in versions:
-        by_barcode_type[(v.barcode, v.image_type)].append(v)
+    by_barcode_type = _live_versions(versions, stats)
 
+    protected = _protected_low_versions(by_barcode_type, stats, main_threshold, detail_threshold)
     groups = []
     summary = {'will_delete': 0, 'keep_threshold': 0, 'keep_only': 0, 'keep_disabled': 0}
 
@@ -473,6 +495,8 @@ def list_low_versions():
                 tag = 'keep_disabled'
             elif total_versions == 1:
                 tag = 'keep_only'
+            elif (barcode, image_type, v.folder_ctime) in protected:
+                tag = 'keep_latest'
             elif count >= threshold:
                 tag = 'keep_threshold'
             else:
@@ -514,7 +538,7 @@ def delete_low_versions():
         return jsonify({'error': 'items required'}), 400
     if not isinstance(delete_files, bool):
         return jsonify({'error': 'delete_files must be a boolean'}), 400
-    if not isinstance(main_threshold, int) or not isinstance(detail_threshold, int):
+    if type(main_threshold) is not int or type(detail_threshold) is not int:
         return jsonify({'error': 'main_threshold and detail_threshold must be integers'}), 400
     if main_threshold < 0 or detail_threshold < 0:
         return jsonify({'error': 'threshold must be >= 0'}), 400
@@ -524,11 +548,11 @@ def delete_low_versions():
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             return jsonify({'error': f'item {i}: must be an object'}), 400
-        if not item.get('barcode') or not item.get('image_type') or not item.get('folder_ctime'):
+        if not isinstance(item.get('barcode'), str) or not item['barcode'] or not item.get('image_type') or not item.get('folder_ctime'):
             return jsonify({'error': f'item {i}: barcode, image_type, folder_ctime required'}), 400
         if item['image_type'] not in ('main', 'detail'):
             return jsonify({'error': f'item {i}: image_type must be main or detail'}), 400
-        if not _ISO_RE.match(item['folder_ctime']):
+        if not isinstance(item['folder_ctime'], str) or not _ISO_RE.match(item['folder_ctime']):
             return jsonify({'error': f'item {i}: folder_ctime must be ISO8601 format'}), 400
 
     # Reject if any images belong to disabled scan roots
@@ -544,10 +568,9 @@ def delete_low_versions():
     # under the same thresholds the user previewed.
     stats = _compute_folder_stats()
     versions = session.query(ImageVersion).all()
-    by_barcode_type = defaultdict(list)
-    for v in versions:
-        by_barcode_type[(v.barcode, v.image_type)].append(v)
+    by_barcode_type = _live_versions(versions, stats)
 
+    protected = _protected_low_versions(by_barcode_type, stats, main_threshold, detail_threshold)
     for i, item in enumerate(items):
         barcode, image_type, folder_ctime = item['barcode'], item['image_type'], item['folder_ctime']
         count, _ = stats.get((barcode, image_type, folder_ctime), (0, 0))
@@ -559,7 +582,9 @@ def delete_low_versions():
                 'error': f'第{i}项已无有效图片，数据可能已变更，请刷新后重试',
                 'invalid_index': i,
             }), 409
-        if threshold == 0 or total_versions <= 1 or count >= threshold:
+        if (threshold == 0 or total_versions <= 1 or count >= threshold
+                or (barcode, image_type, folder_ctime) in protected
+                or not any(v.folder_ctime == folder_ctime for v in by_barcode_type[(barcode, image_type)])):
             return jsonify({
                 'error': f'第{i}项不符合删除条件（阈值={threshold}，版本数={total_versions}，图片数={count}），数据可能已变更，请刷新后重试',
                 'invalid_index': i,

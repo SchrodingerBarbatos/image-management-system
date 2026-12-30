@@ -183,7 +183,7 @@ def pending_client(db, monkeypatch):
     import routes.pending as pending_mod
 
     monkeypatch.setattr(pending_mod, 'session', db)
-    monkeypatch.setattr(pending_mod, 'update_all_versions', lambda: None)
+    monkeypatch.setattr(pending_mod, 'update_versions_for_barcode', lambda barcode: None)
     app = Flask(__name__)
     app.register_blueprint(pending_mod.pending_bp, url_prefix='/api')
     return app.test_client()

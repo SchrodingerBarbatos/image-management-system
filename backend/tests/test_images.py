@@ -727,3 +727,37 @@ def test_delete_version_file_outside_root(client, sess, tmp_path):
     assert sess.get(Image, img.id) is not None
     # No deleted_folders written
     assert sess.query(DeletedFolder).count() == 0
+
+
+def test_barcode_overview_filters_before_pagination(client, sess):
+    from models import BarcodeSetting, ImageVersion
+    _make_root(sess)
+    old, new = '2024-01-01T00:00:00', '2024-02-01T00:00:00'
+    _make_image(sess, 'A', 'main', new)
+    older = [_make_image(sess, 'A', 'main', old, f'{i}.jpg').id for i in range(3)]
+    _make_image(sess, 'B', 'detail', new)
+    for when in (old, new):
+        sess.add(ImageVersion(barcode='A', image_type='main', folder_ctime=when,
+                              version_label=when[:7], is_latest=when == new, content_hash=when))
+    sess.add(BarcodeSetting(barcode='A', default_main_ctime=old))
+    sess.commit()
+    res = client.get('/api/barcodes/A/detail?page_size=1').get_json()
+    assert len(res['versions']) == 2
+    assert res['main']['version'] == old
+    assert res['main']['items'][0]['id'] == older[0]
+    assert res['main']['total'] == 3 and res['detail']['total'] == 0
+    assert client.get('/api/barcodes/A/detail?main=').get_json()['main']['total'] == 4
+    assert client.get('/api/barcodes/A/detail?main=unavailable').get_json()['main']['version'] == old
+    params = dict(barcode_exact='A', image_type='main', folder_ctime=old, sort='sequence')
+    page = client.get('/api/images', query_string={**params, 'page': 2, 'page_size': 1}).get_json()
+    assert page['items'][0]['id'] == older[1] and page['total'] == 3
+    ids = client.get('/api/images', query_string={**params, 'ids_only': 'true'}).get_json()
+    assert sorted(ids['ids']) == older
+    assert client.get('/api/images?ids_only=true').status_code == 400
+    assert client.get('/api/images', query_string={
+        **params, 'ids_only': 'true', 'scan_root_id': 2**63,
+    }).status_code == 400
+    for query in ('order=desc&page=2', 'sort=main_count&order=desc', 'barcode=A'):
+        data = client.get('/api/barcodes?page_size=1&' + query).get_json()
+        assert data['items'][0]['barcode'] == 'A' and data['items'][0]['main_versions'] == 2
+        assert data['total'] == (1 if query == 'barcode=A' else 2)

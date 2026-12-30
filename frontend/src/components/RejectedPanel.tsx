@@ -16,19 +16,24 @@ const RejectedPanel: React.FC = () => {
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [stats, setStats] = useState<RejectedBarcodeStats | null>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dataRequestRef = useRef(0);
 
   // Debounce barcode input → filters
   useEffect(() => {
     if (debounceTimer.current) clearTimeout(debounceTimer.current);
     debounceTimer.current = setTimeout(() => {
+      if ((filters.barcode || '') === barcodeInput) return;
+      setPage(1);
+      setSelectedRowKeys([]);
       setFilters(prev => ({ ...prev, barcode: barcodeInput || undefined }));
     }, 300);
     return () => {
       if (debounceTimer.current) clearTimeout(debounceTimer.current);
     };
-  }, [barcodeInput]);
+  }, [barcodeInput, filters.barcode]);
 
   const fetchData = useCallback(async () => {
+    const requestId = ++dataRequestRef.current;
     setLoading(true);
     try {
       const result = await rejectedBarcodeApi.list({
@@ -36,14 +41,17 @@ const RejectedPanel: React.FC = () => {
         page_size: pageSize,
         ...filters,
       });
-      setData(result.items);
-      setTotal(result.total);
+      if (requestId === dataRequestRef.current) {
+        setData(result.items);
+        setTotal(result.total);
+        if (page > 1 && !result.items.length) setPage(Math.max(1, Math.ceil(result.total / pageSize)));
+      }
     } catch {
-      message.error('获取数据失败');
+      if (requestId === dataRequestRef.current) message.error('获取数据失败');
     } finally {
-      setLoading(false);
+      if (requestId === dataRequestRef.current) setLoading(false);
     }
-  }, [page, pageSize, filters]);
+  }, [page, pageSize, filters, message]);
 
   const fetchStats = useCallback(async () => {
     try {
@@ -55,9 +63,11 @@ const RejectedPanel: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    fetchData();
-    fetchStats();
-  }, [fetchData, fetchStats]);
+    void fetchData();
+    return () => { dataRequestRef.current++; };
+  }, [fetchData]);
+
+  useEffect(() => { void fetchStats(); }, [fetchStats]);
 
   const handleDelete = async (id: number) => {
     try {
@@ -99,6 +109,8 @@ const RejectedPanel: React.FC = () => {
 
   const handleResetFilters = () => {
     setBarcodeInput('');
+    setPage(1);
+    setSelectedRowKeys([]);
     setFilters({});
   };
 
