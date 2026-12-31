@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
-import { Switch, Button, Popconfirm, App, Spin, Tooltip, Input, Tag, Alert } from 'antd';
+import { Button, Modal, App } from 'antd';
 import {
   FolderOpenOutlined,
   DeleteOutlined,
@@ -31,8 +31,22 @@ function formatTime(timestamp: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+function SettingSwitch({ checked, onChange, label, disabled }: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label: string;
+  disabled?: boolean;
+}) {
+  return <button type="button" role="switch" aria-label={label} aria-checked={checked}
+    className="setting-switch" disabled={disabled} onClick={() => onChange(!checked)}>
+    {checked ? 'ON' : 'OFF'}
+  </button>;
+}
+
 const LogsView: React.FC = () => {
   const { message } = App.useApp();
+  const [confirm, setConfirm] = useState<'local' | 'server' | 'logs' | null>(null);
+  const [reveal, setReveal] = useState(false);
   const [debugMode, setDebugMode] = useState(false);
   const [logDir, setLogDir] = useState('');
   const [logFiles, setLogFiles] = useState<LogFileInfo[]>([]);
@@ -51,15 +65,16 @@ const LogsView: React.FC = () => {
   const [networkSaving, setNetworkSaving] = useState(false);
   const [clearing, setClearing] = useState(false);
 
-  const fetchData = async () => {
+  const fetchData = async (signal?: AbortSignal) => {
     setLoading(true);
     setLoadFailed(false);
     try {
       const [networkRes, debugRes, dirRes] = await Promise.all([
-        settingsApi.getNetworkSettings(),
-        settingsApi.getDebugMode(),
-        settingsApi.getLogDir(),
+        settingsApi.getNetworkSettings(signal),
+        settingsApi.getDebugMode(signal),
+        settingsApi.getLogDir(signal),
       ]);
+      if (signal?.aborted) return;
       setLanMode(networkRes.lan_mode);
       setSavedLanMode(networkRes.lan_mode);
       setTokenConfigured(networkRes.api_token_configured);
@@ -68,14 +83,18 @@ const LogsView: React.FC = () => {
       setLogDir(dirRes.log_dir);
       setLogFiles(dirRes.files);
     } catch {
-      setLoadFailed(true);
+      if (!signal?.aborted) setLoadFailed(true);
     } finally {
       // Let another navigation interrupt mounting the settings controls.
-      React.startTransition(() => setLoading(false));
+      if (!signal?.aborted) React.startTransition(() => setLoading(false));
     }
   };
 
-  useEffect(() => { fetchData(); }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchData(controller.signal);
+    return () => controller.abort();
+  }, []);
 
   const handleToggleDebug = async (checked: boolean) => {
     setSwitching(true);
@@ -97,6 +116,7 @@ const LogsView: React.FC = () => {
     }
     const bytes = new Uint8Array(24);
     window.crypto.getRandomValues(bytes);
+    setReveal(false);
     setTokenInput(
       Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join(''),
     );
@@ -123,7 +143,7 @@ const LogsView: React.FC = () => {
       if (token) {
         browserTokenSaved = writeStoredApiToken(token);
         setBrowserTokenConfigured(browserTokenSaved);
-        if (browserTokenSaved) setTokenInput('');
+        if (browserTokenSaved) { setTokenInput(''); setReveal(false); }
       }
       setLanMode(res.lan_mode);
       setSavedLanMode(res.lan_mode);
@@ -150,6 +170,7 @@ const LogsView: React.FC = () => {
       return;
     }
     setBrowserTokenConfigured(false);
+    setReveal(false);
     setTokenInput('');
     message.success('已清除当前浏览器保存的 Token，服务器配置未改变');
   };
@@ -165,6 +186,7 @@ const LogsView: React.FC = () => {
       );
       writeStoredApiToken('');
       setBrowserTokenConfigured(false);
+      setReveal(false);
       setTokenInput('');
       setLanMode(res.lan_mode);
       setSavedLanMode(res.lan_mode);
@@ -207,21 +229,32 @@ const LogsView: React.FC = () => {
     }
   };
 
-  if (loading) {
-    return (
-      <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 80 }}>
-        <Spin />
-      </div>
-    );
-  }
+  if (loading) return <div className="panel-pad hint" role="status">正在加载系统设置…</div>;
 
   if (loadFailed) {
     return <div className="panel panel-pad" role="alert">
-      加载系统设置信息失败 <Button onClick={fetchData}>重试</Button>
+      加载系统设置信息失败 <Button onClick={() => void fetchData()}>重试</Button>
     </div>;
   }
 
   const networkDirty = lanMode !== savedLanMode;
+  const confirmation = confirm && {
+    local: {
+      title: '清除当前浏览器保存的 Token？',
+      body: '服务器上的 Token 不会改变；清除后需要重新输入才能执行修改操作。',
+      apply: handleForgetBrowserToken,
+    },
+    server: {
+      title: '清除服务器 API Token？',
+      body: '清除后所有修改操作都不再鉴权，局域网设备可直接操作。',
+      apply: handleClearServerToken,
+    },
+    logs: {
+      title: '确定清理所有日志文件吗？',
+      body: '此操作不可撤销。',
+      apply: handleClearLogs,
+    },
+  }[confirm];
 
   return (
     <div className="logs-grid">
@@ -229,94 +262,72 @@ const LogsView: React.FC = () => {
         <div className="panel-head">
           <GlobalOutlined style={{ color: lanMode ? 'var(--green)' : 'var(--t3)' }} />
           <span className="panel-title">局域网访问</span>
-          <Tag color={networkDirty ? 'processing' : lanMode ? 'success' : 'default'}>
+          <span className="setting-badge" data-color={networkDirty ? 'processing' : lanMode ? 'success' : 'default'}>
             {networkDirty
               ? lanMode ? '待保存开启' : '待保存关闭'
               : lanMode ? '已配置开启' : '仅本机访问'}
-          </Tag>
-          <Switch
-            checked={lanMode}
-            onChange={setLanMode}
-            checkedChildren="ON"
-            unCheckedChildren="OFF"
-            style={{ marginLeft: 'auto' }}
-          />
+          </span>
+          <SettingSwitch label="局域网访问" checked={lanMode} onChange={setLanMode} />
         </div>
         <div className="panel-pad network-settings">
-          <Alert
-            showIcon
-            type={lanMode && !tokenConfigured ? 'error' : lanMode ? 'warning' : 'info'}
-            message={lanMode
+          <div className="setting-notice" role="alert"
+            data-level={lanMode && !tokenConfigured ? 'error' : lanMode ? 'warning' : 'info'}>
+            <strong>{lanMode
               ? tokenConfigured
                 ? '局域网访问已配置；修改操作必须携带 API Token。'
                 : '局域网访问将不启用鉴权，局域网内设备可直接执行增删改操作。'
-              : '当前仅允许本机通过 127.0.0.1 访问。'}
-            description="监听地址和 Windows 防火墙规则会在应用重启时更新。"
-          />
+              : '当前仅允许本机通过 127.0.0.1 访问。'}</strong>
+            <div>监听地址和 Windows 防火墙规则会在应用重启时更新。</div>
+          </div>
 
           <div className="network-token-row">
             <div className="network-token-copy">
               <div className="setting-label">
                 <KeyOutlined />
                 API Token（可选）
-                <Tag color={tokenConfigured ? 'success' : 'warning'}>
+                <span className="setting-badge" data-color={tokenConfigured ? 'success' : 'warning'}>
                   {tokenConfigured ? '已启用鉴权' : '未启用鉴权'}
-                </Tag>
-                <Tag color={browserTokenConfigured ? 'blue' : 'default'}>
+                </span>
+                <span className="setting-badge" data-color={browserTokenConfigured ? 'blue' : 'default'}>
                   {browserTokenConfigured ? '本浏览器已保存' : '本浏览器未保存'}
-                </Tag>
+                </span>
               </div>
               <div className="setting-description">
                 可留空开放访问；已配置时留空会保留服务器 Token。输入新值可设置或替换，并仅在当前浏览器保存一份用于请求鉴权。
               </div>
             </div>
-            <Input.Password
-              value={tokenInput}
-              onChange={(event) => setTokenInput(event.target.value)}
-              placeholder={tokenConfigured ? '留空以保留现有 Token' : '可留空；如需鉴权请输入至少 16 位'}
-              autoComplete="new-password"
-              maxLength={256}
-              prefix={<SafetyCertificateOutlined />}
-            />
+            <div className="setting-password">
+              <SafetyCertificateOutlined />
+              <input type={reveal ? 'text' : 'password'} aria-label="API Token"
+                value={tokenInput} onChange={event => setTokenInput(event.target.value)}
+                placeholder={tokenConfigured ? '留空以保留现有 Token' : '可留空；如需鉴权请输入至少 16 位'}
+                autoComplete="new-password" maxLength={256} />
+              <button type="button" aria-pressed={reveal} onClick={() => setReveal(!reveal)}>
+                {reveal ? '隐藏' : '显示'}
+              </button>
+            </div>
           </div>
 
           <div className="network-actions">
-            <Button onClick={generateSecureToken}>生成安全 Token</Button>
+            <button className="zone-control" onClick={generateSecureToken}>生成安全 Token</button>
             {browserTokenConfigured && (
-              <Popconfirm
-                title="清除当前浏览器保存的 Token？"
-                description="服务器上的 Token 不会改变；清除后需要重新输入才能执行修改操作。"
-                onConfirm={handleForgetBrowserToken}
-                okText="清除"
-                cancelText="取消"
-              >
-                <Button>清除本浏览器 Token</Button>
-              </Popconfirm>
+              <button className="zone-control" disabled={networkSaving} onClick={() => setConfirm('local')}>
+                清除本浏览器 Token
+              </button>
             )}
             {tokenConfigured && (
-              <Popconfirm
-                title="清除服务器 API Token？"
-                description="清除后所有修改操作都不再鉴权，局域网设备可直接操作。"
-                onConfirm={handleClearServerToken}
-                okText="清除"
-                cancelText="取消"
-                okButtonProps={{ danger: true }}
-              >
-                <Button danger loading={networkSaving}>清除服务器 Token</Button>
-              </Popconfirm>
+              <button className="zone-control danger" disabled={networkSaving} onClick={() => setConfirm('server')}>
+                清除服务器 Token
+              </button>
             )}
-            <Button type="primary" loading={networkSaving} onClick={handleSaveNetwork}>
-              保存网络设置
-            </Button>
+            <button className="zone-control primary" disabled={networkSaving} onClick={handleSaveNetwork}>
+              {networkSaving ? '正在保存…' : '保存网络设置'}
+            </button>
           </div>
 
-          {restartRequired && (
-            <Alert
-              showIcon
-              type="warning"
-              message="网络访问范围已改变，请重启应用后生效"
-            />
-          )}
+          {restartRequired && <div role="status" className="setting-notice" data-level="warning">
+            网络访问范围已改变，请重启应用后生效
+          </div>}
         </div>
       </div>
 
@@ -324,17 +335,10 @@ const LogsView: React.FC = () => {
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
           <Led color={debugMode ? 'amber' : undefined} />
           <span className="panel-title">调试模式</span>
-          <Tooltip title="开启后会记录详细诊断日志，可能影响性能，仅在排查问题时使用。">
+          <span title="开启后会记录详细诊断日志，可能影响性能，仅在排查问题时使用。">
             <ExclamationCircleOutlined style={{ color: 'var(--amber)', fontSize: 12 }} />
-          </Tooltip>
-          <Switch
-            checked={debugMode}
-            onChange={handleToggleDebug}
-            loading={switching}
-            checkedChildren="ON"
-            unCheckedChildren="OFF"
-            style={{ marginLeft: 'auto' }}
-          />
+          </span>
+          <SettingSwitch label="调试模式" checked={debugMode} onChange={handleToggleDebug} disabled={switching} />
         </div>
         <div style={{ fontSize: 12, color: 'var(--t3)' }}>
           开启后会记录详细诊断日志，可能影响性能，仅在排查问题时使用。
@@ -358,9 +362,9 @@ const LogsView: React.FC = () => {
           >
             {logDir}
           </code>
-          <Button icon={<FolderOpenOutlined />} onClick={handleOpenDir} size="small">
-            打开日志目录
-          </Button>
+          <button className="zone-control" onClick={handleOpenDir}>
+            <FolderOpenOutlined /> 打开日志目录
+          </button>
         </div>
       </div>
 
@@ -368,19 +372,10 @@ const LogsView: React.FC = () => {
         <div className="panel-head">
           <span className="panel-title">日志文件</span>
           <span className="hint mono">{logFiles.length} 个文件</span>
-          <span style={{ marginLeft: 'auto' }}>
-            <Popconfirm
-              title="确定清理所有日志文件吗？"
-              description="此操作不可撤销。"
-              onConfirm={handleClearLogs}
-              okText="确定"
-              cancelText="取消"
-            >
-              <Button icon={<DeleteOutlined />} danger loading={clearing} size="small">
-                清理日志
-              </Button>
-            </Popconfirm>
-          </span>
+          <button className="zone-control danger" style={{ marginLeft: 'auto' }}
+            disabled={clearing} onClick={() => setConfirm('logs')}>
+            <DeleteOutlined /> {clearing ? '正在清理…' : '清理日志'}
+          </button>
         </div>
         {logFiles.length === 0 ? (
           <div className="panel-pad hint">暂无日志文件</div>
@@ -399,6 +394,16 @@ const LogsView: React.FC = () => {
           </div>
         )}
       </div>
+      {confirmation && (
+        <Modal open title={confirmation.title} okButtonProps={{ danger: true }}
+          okText={confirm === 'logs' ? '确定' : '清除'} cancelText="取消"
+          onCancel={() => setConfirm(null)} onOk={() => {
+            setConfirm(null);
+            void confirmation.apply();
+          }}>
+          {confirmation.body}
+        </Modal>
+      )}
     </div>
   );
 };

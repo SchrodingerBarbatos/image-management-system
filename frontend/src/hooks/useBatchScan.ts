@@ -1,5 +1,5 @@
 import { useViewOpened, useViewReturn } from '../shell/CachedView';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App } from 'antd';
 import { BatchTaskInfo, taskApi } from '../services/api';
 
@@ -42,7 +42,7 @@ export function useBatchScan<T extends { page: number }>(
     setResults(null);
   };
 
-  const load = async (id: number, page = 1) => {
+  const load = useCallback(async (id: number, page = 1) => {
     if (currentId.current !== id) return;
     const request = ++pageRequest.current;
     setLoading(true);
@@ -54,7 +54,11 @@ export function useBatchScan<T extends { page: number }>(
     } finally {
       if (request === pageRequest.current) setLoading(false);
     }
-  };
+  }, [getPage, pageSize, message]);
+
+  const goTo = useCallback((page: number) => {
+    if (currentId.current !== null) void load(currentId.current, page);
+  }, [load]);
 
   const refresh = async (restore = false) => {
     const request = ++historyRequest.current;
@@ -178,19 +182,22 @@ export function useBatchScan<T extends { page: number }>(
     else void refresh(true);
   });
 
+  // Selection changes must not rerender the entire history and its controls.
+  const rail = useMemo(() => ({
+    tasks,
+    selectedTaskId: current?.id,
+    onSelectTask: (id: number) => {
+      const task = tasks.find(item => item.id === id);
+      if (task) select(task);
+    },
+    onDeleteTask: deleteTask,
+    onRefresh: () => void refresh(),
+  }), [tasks, current?.id, list, getPage, remove, pageSize, message]);
+
   return {
     current, creating, loading, results, selected, setSelected, selectAll, selecting,
     polling: !!current && active(current), create, reload,
-    goTo: (page: number) => { if (current) void load(current.id, page); },
-    rail: {
-      tasks,
-      selectedTaskId: current?.id,
-      onSelectTask: (id: number) => {
-        const task = tasks.find(item => item.id === id);
-        if (task) select(task);
-      },
-      onDeleteTask: deleteTask,
-      onRefresh: () => void refresh(),
-    },
+    goTo,
+    rail,
   };
 }

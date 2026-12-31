@@ -567,8 +567,8 @@ export interface NetworkSettings {
 }
 
 export const settingsApi = {
-  getNetworkSettings: () =>
-    api.get<NetworkSettings>('/settings/network').then(r => r.data),
+  getNetworkSettings: (signal?: AbortSignal) =>
+    api.get<NetworkSettings>('/settings/network', { signal }).then(r => r.data),
   setNetworkSettings: (
     data: { lan_mode: boolean; api_token?: string },
     authToken?: string,
@@ -578,12 +578,12 @@ export const settingsApi = {
       data,
       authToken ? { headers: { 'X-API-Token': authToken } } : undefined,
     ).then(r => r.data),
-  getDebugMode: () =>
-    api.get<{ debug_mode: boolean }>('/settings/debug-mode').then(r => r.data),
+  getDebugMode: (signal?: AbortSignal) =>
+    api.get<{ debug_mode: boolean }>('/settings/debug-mode', { signal }).then(r => r.data),
   setDebugMode: (debugMode: boolean) =>
     api.put<{ debug_mode: boolean; message: string }>('/settings/debug-mode', { debug_mode: debugMode }).then(r => r.data),
-  getLogDir: () =>
-    api.get<LogDirInfo>('/settings/log-dir').then(r => r.data),
+  getLogDir: (signal?: AbortSignal) =>
+    api.get<LogDirInfo>('/settings/log-dir', { signal }).then(r => r.data),
   clearLogs: () =>
     api.post<{ cleared_count: number; failed: string[] }>('/settings/clear-logs').then(r => r.data),
   openLogDir: () =>

@@ -86,8 +86,8 @@ const LibraryView: React.FC<Props> = ({ onDataChanged, refreshRevision }) => {
 
   const handleRowClick = useCallback((bc: string) => {
     setSelectedBarcode(bc);
-    setSelectedMainIds(new Set());
-    setSelectedDetailIds(new Set());
+    setSelectedMainIds(ids => ids.size ? new Set() : ids);
+    setSelectedDetailIds(ids => ids.size ? new Set() : ids);
   }, []);
   const changePage = useCallback((p: number, ps: number) => { setPage(p); setPageSize(ps); }, []);
   const changeSort = useCallback((field: string, order: 'asc' | 'desc') => {

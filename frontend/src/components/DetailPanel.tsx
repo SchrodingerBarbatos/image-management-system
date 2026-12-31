@@ -36,7 +36,7 @@ interface Props {
 
 interface ThumbCardProps {
   img: ImageRec;
-  eager: boolean;
+  priority: boolean;
   selected: boolean;
   onToggle: (id: number, type: 'main' | 'detail') => void;
   onDelete: (img: ImageRec) => void;
@@ -46,7 +46,7 @@ interface ThumbCardProps {
 
 const touchControls = typeof window !== 'undefined' && window.matchMedia('(any-pointer: coarse)').matches;
 
-const ThumbCard = React.memo(({ img, eager, selected, onToggle, onDelete, onInfo, onPreview }: ThumbCardProps) => {
+const ThumbCard = React.memo(({ img, priority, selected, onToggle, onDelete, onInfo, onPreview }: ThumbCardProps) => {
   const [showTools, setShowTools] = useState(touchControls);
   const reveal = showTools ? undefined : () => setShowTools(true);
   const image = useRef<HTMLImageElement>(null);
@@ -56,9 +56,9 @@ const ThumbCard = React.memo(({ img, eager, selected, onToggle, onDelete, onInfo
     const node = image.current!;
     if (node.getAttribute('src') === node.dataset.thumbnail) return;
     node.style.visibility = 'hidden';
-    node.removeAttribute('src');
-    if (eager) node.src = node.dataset.thumbnail!;
-  }, [img.id, eager]);
+    if (priority) node.src = node.dataset.thumbnail!;
+    else node.removeAttribute('src');
+  }, [img.id, priority]);
   return (
     <div className={`thumb${selected ? ' selected' : ''}`} onPointerEnter={reveal} onFocus={reveal}>
       <button className="thumb-preview" aria-label={`预览 ${img.filename}`} onClick={() => onPreview(img)}>
@@ -115,6 +115,9 @@ const ImagePreview = React.memo(React.forwardRef<PreviewHandle, { main: ImageRec
       <Image.PreviewGroup items={urls}
         preview={{
           visible, current,
+          // The app shell already owns scrolling. Keep both portals outside
+          // the clipped grid without repeatedly locking document.body.
+          getContainer: () => document.getElementById('root')!,
           transitionName: '', maskTransitionName: '',
           onChange: index => setPreview(group[index]),
           onVisibleChange: setVisible,
@@ -163,27 +166,47 @@ const DetailPanel: React.FC<Props> = ({
       if (node.inert) node.inert = false;
     };
   }, [switching, displayedBarcode]);
-  // Limit speculative requests to the next row inside this scroll panel.
+  // Load the first row immediately, then spread work for the rest of the
+  // viewport across frames. Cancel queued work when the user switches rows.
   useEffect(() => {
     const root = scroller.current;
     if (!root || !images.length || switching) return;
-    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        const img = entry.target as HTMLImageElement;
-        if (img.isConnected && !img.hasAttribute('src')) img.src = img.dataset.thumbnail!;
+    const pending = new Set<HTMLImageElement>();
+    let frame = 0;
+    let stopped = false;
+    const pump = () => {
+      frame = 0;
+      if (stopped || root.getAttribute('aria-hidden') === 'true') return;
+      let budget = 6;
+      for (const img of pending) {
+        pending.delete(img);
         observer?.unobserve(img);
+        if (!img.isConnected || img.hasAttribute('src')) continue;
+        img.src = img.dataset.thumbnail!;
+        if (--budget === 0) break;
       }
-    }, { root, rootMargin: '120px 0px' });
-    // Let the first row finish before loading more rows for a transient selection.
+      if (pending.size) frame = requestAnimationFrame(pump);
+    };
+    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
+      if (stopped) return;
+      for (const entry of entries) {
+        const img = entry.target as HTMLImageElement;
+        if (entry.isIntersecting) pending.add(img);
+        else pending.delete(img);
+      }
+      if (!frame && pending.size) frame = requestAnimationFrame(pump);
+    }, { root, rootMargin: '100px 0px' });
     const timer = window.setTimeout(() => {
       root.querySelectorAll<HTMLImageElement>('img[data-thumbnail]:not([src])').forEach(img => {
         if (observer) observer.observe(img);
-        else img.src = img.dataset.thumbnail!;
+        else pending.add(img);
       });
+      if (!observer) pump();
     }, 16);
     return () => {
+      stopped = true;
       window.clearTimeout(timer);
+      cancelAnimationFrame(frame);
       observer?.disconnect();
     };
   }, [images, switching]);
@@ -510,23 +533,16 @@ const DetailPanel: React.FC<Props> = ({
     }
   };
 
-  /* ---------- 缩略图卡片 ---------- */
-  const renderImage = (img: ImageRec, index: number) => {
-    const selected = selectedMainIds.has(img.id) || selectedDetailIds.has(img.id);
-    return (
-      <ThumbCard
-        // Keep the grid layout stable when replacing the page of results.
-        key={index}
-        img={img}
-        eager={index < 6 && (img.image_type === 'main' || !mainImages.length)}
-        selected={selected}
-        onToggle={toggleCheck}
-        onDelete={setDeleteTarget}
-        onInfo={setInfoTarget}
-        onPreview={openPreview}
-      />
-    );
-  };
+  const renderCards = useCallback((items: ImageRec[], selected: Set<number>, firstZone: boolean) =>
+    items.map((img, index) => (
+      <ThumbCard key={index} img={img} priority={firstZone && index < 6}
+        selected={selected.has(img.id)} onToggle={toggleCheck} onDelete={setDeleteTarget}
+        onInfo={setInfoTarget} onPreview={openPreview} />
+    )), [toggleCheck, openPreview]);
+  const mainCards = useMemo(() => renderCards(mainImages, selectedMainIds, true),
+    [renderCards, mainImages, selectedMainIds]);
+  const detailCards = useMemo(() => renderCards(detailImages, selectedDetailIds, !mainImages.length),
+    [renderCards, detailImages, selectedDetailIds, mainImages.length]);
 
   if (!barcode) {
     return (
@@ -679,7 +695,7 @@ const DetailPanel: React.FC<Props> = ({
           ><DeleteOutlined /></button>
         </div>
         <div className="thumb-grid">
-          {zoneImages.map(renderImage)}
+          {isMain ? mainCards : detailCards}
         </div>
         {zoneImages.length === 0 && !loading && (
           <div className="hint" style={{ padding: '10px 0' }}>此版本下暂无{title}</div>

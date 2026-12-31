@@ -79,6 +79,14 @@ class Image(Base):
         Index('idx_scanroot_token', 'scan_root_id', 'last_scan_token'),
     )
 
+# Keep the review queue small even when most of the library is confirmed.
+# The equality key precedes the exact pagination order, then the join key.
+pending_queue_index = Index(
+    'idx_image_pending_queue', Image.status, Image.barcode, Image.sequence, Image.id,
+    Image.scan_root_id, sqlite_where=Image.confirmed.is_(False),
+)
+
+
 class ImageVersion(Base):
     __tablename__ = 'image_version'
     id = Column(Integer, primary_key=True)

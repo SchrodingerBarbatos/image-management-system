@@ -34,12 +34,14 @@ function fmtSize(bytes: number): string {
 
 type ScanResult = DuplicateScanResultItem | LowVersionScanResultItem;
 
-const ResultRow = React.memo(({ item, disabled, checked, onToggle }: {
+function ResultStatus({ value }: { value: { color: string; label: string } }) {
+  return <span className="batch-status" data-color={value.color}>{value.label}</span>;
+}
+
+function ResultRow({ item, onToggle }: {
   item: ScanResult;
-  disabled: boolean;
-  checked: boolean;
   onToggle: (id: number) => void;
-}) => {
+}) {
   const low = 'status_tag' in item;
   const selectable = !low || item.status_tag === 'will_delete';
   const deletion = DELETE_STATUS_CONFIG[item.delete_status] ?? { color: 'default', label: item.delete_status };
@@ -52,18 +54,27 @@ const ResultRow = React.memo(({ item, disabled, checked, onToggle }: {
       <td>{item.folder_ctime.slice(0, 19)}</td>
       <td>{item.image_count}</td>
       <td>{fmtSize(item.total_file_size)}</td>
-      <td><Tag color={status.color}>{status.label}</Tag></td>
+      <td><ResultStatus value={status} /></td>
       <td>
         {selectable && (low && item.delete_status !== 'pending'
-          ? <Tag color={deletion.color}>{deletion.label}</Tag>
+          ? <ResultStatus value={deletion} />
           : <input type="checkbox" className="batch-check"
               aria-label={`选择${low ? '低版本' : '重复文件夹'} ${item.barcode} ${item.folder_ctime}`}
-              disabled={disabled || item.delete_status !== 'pending'}
-              checked={checked} onChange={() => onToggle(item.id)} />)}
+              value={item.id} disabled={item.delete_status !== 'pending'}
+              onChange={() => onToggle(item.id)} />)}
       </td>
     </tr>
   );
-});
+}
+
+const ResultRows = React.memo(({ items, onToggle }: {
+  items: ScanResult[];
+  onToggle: (id: number) => void;
+}) => <>{items.map((item, slot) => (
+  <ResultRow key={slot} item={item} onToggle={onToggle} />
+))}</>);
+
+const ResultPagination = React.memo(Pagination);
 
 // Both result types have fixed columns and server pagination. A selection
 // changes only the affected inputs, without rebuilding the table model.
@@ -82,23 +93,31 @@ function ResultsTable({ kind, results, selected, setSelected, loading, disabled,
     else next.add(id);
     return next;
   }), [setSelected]);
+  // Only reconcile native inputs before paint. The ID set covers other pages
+  // too and stays authoritative when a slot is reused for another result.
+  const body = React.useRef<HTMLTableSectionElement>(null);
+  React.useLayoutEffect(() => {
+    body.current!.querySelectorAll<HTMLInputElement>('.batch-check').forEach(box => {
+      const checked = !box.disabled && selected.has(Number(box.value));
+      if (box.checked !== checked) box.checked = checked;
+    });
+  }, [results.items, selected]);
   const low = kind === 'lowVersions';
   return (
     <div className="panel data-table" aria-busy={loading}>
       {loading && <div role="status" className="hint">正在加载结果…</div>}
-      <table aria-label={low ? '低版本扫描结果' : '重复文件夹扫描结果'}>
-        <thead><tr>
-          {['条码', '类型', '版本', '文件夹时间', '图片数', '大小', low ? '状态' : '删除状态', '选择']
-            .map(title => <th scope="col" key={title}>{title}</th>)}
-        </tr></thead>
-        <tbody>
-          {results.items.map(item => (
-            <ResultRow key={item.id} item={item} disabled={disabled || loading}
-              checked={selected.has(item.id)} onToggle={toggle} />
-          ))}
-        </tbody>
-      </table>
-      <Pagination size="small" current={results.page} pageSize={results.page_size}
+      <fieldset className="result-page" disabled={disabled || loading}>
+        <table aria-label={low ? '低版本扫描结果' : '重复文件夹扫描结果'}>
+          <thead><tr>
+            {['条码', '类型', '版本', '文件夹时间', '图片数', '大小', low ? '状态' : '删除状态', '选择']
+              .map(title => <th scope="col" key={title}>{title}</th>)}
+          </tr></thead>
+          <tbody ref={body}>
+            <ResultRows items={results.items} onToggle={toggle} />
+          </tbody>
+        </table>
+      </fieldset>
+      <ResultPagination size="small" current={results.page} pageSize={results.page_size}
         total={results.total} showSizeChanger={false} disabled={loading} onChange={goTo} />
     </div>
   );
@@ -291,7 +310,7 @@ const BatchView: React.FC<Props> = ({ onCompleted }) => {
         {dupResults && dupResults.items.length > 0 && (
           <>
             <div className="toolbar">
-              <Checkbox disabled={busy || dup.selecting} checked={dupAllChecked} indeterminate={dupIndeterminate} onChange={toggleDupPage}>
+              <Checkbox disabled={busy || dup.selecting || dup.loading} checked={dupAllChecked} indeterminate={dupIndeterminate} onChange={toggleDupPage}>
                 全选当前页
               </Checkbox>
               <Button size="small" onClick={() => dup.selectAll('duplicate')} loading={dup.selecting} disabled={busy}>
@@ -395,7 +414,7 @@ const BatchView: React.FC<Props> = ({ onCompleted }) => {
         {lowResults && lowResults.items.length > 0 && (
           <>
             <div className="toolbar">
-              <Checkbox disabled={busy || low.selecting} checked={lowAllChecked} indeterminate={lowIndeterminate} onChange={toggleLowPage}>
+              <Checkbox disabled={busy || low.selecting || low.loading} checked={lowAllChecked} indeterminate={lowIndeterminate} onChange={toggleLowPage}>
                 全选当前页（仅将删除项）
               </Checkbox>
               <Button size="small" onClick={() => low.selectAll('low-version')} loading={low.selecting} disabled={busy}>
@@ -646,7 +665,7 @@ const BatchView: React.FC<Props> = ({ onCompleted }) => {
       {activeTab === 'lowVersions' && renderLowVersions()}
       {activeTab === 'duplicateVersions' && renderDuplicateVersions()}
 
-      <Modal
+      {confirmVisible && <Modal
         title={confirmTitle}
         open={confirmVisible}
         onOk={handleConfirmDelete}
@@ -659,7 +678,7 @@ const BatchView: React.FC<Props> = ({ onCompleted }) => {
         {confirmDeleteFiles && (
           <p style={{ color: 'var(--red)', fontWeight: 'bold' }}>⚠ 将同时删除磁盘上的文件！</p>
         )}
-      </Modal>
+      </Modal>}
     </>
   );
 };

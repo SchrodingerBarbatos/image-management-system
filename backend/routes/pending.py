@@ -1,4 +1,5 @@
 from flask import Blueprint, request, jsonify
+from sqlalchemy import func
 from models import session, Image, ScanRoot
 from routes.batch import _maybe_record_deleted_folder
 from versioning import update_versions_for_barcode
@@ -21,10 +22,14 @@ def _pending_query(sess):
         ScanRoot.enabled.is_(True),
     )
 
+
+def _pending_count():
+    return _pending_query(session).with_entities(func.count(Image.id)).scalar()
+
+
 @pending_bp.route('/pending/count', methods=['GET'])
 def pending_count():
-    count = _pending_query(session).count()
-    return jsonify({'count': count})
+    return jsonify({'count': _pending_count()})
 
 @pending_bp.route('/pending', methods=['GET'])
 def list_pending():
@@ -35,9 +40,12 @@ def list_pending():
         page, size = parse_pagination()
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
-    items = query.offset((page - 1) * size).limit(size).all()
+    offset = (page - 1) * size
+    items = query.offset(offset).limit(size).all()
+    # A short page is the end, unless it is an out-of-range request.
+    total = offset + len(items) if len(items) < size and (items or page == 1) else _pending_count()
     return jsonify({'items': [_pending_to_dict(img) for img in items],
-                    'total': query.order_by(None).count(), 'page': page, 'page_size': size})
+                    'total': total, 'page': page, 'page_size': size})
 
 
 @pending_bp.route('/pending/confirm', methods=['POST'])

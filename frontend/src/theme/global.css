@@ -386,7 +386,7 @@ body {
 /* Keep the previous layer for a short return trip. The active view and the
    outlet shield both sit above it. Older browsers skip the delay. */
 .view-outlet:not([data-keyboard]) > .view[aria-hidden="true"] {
-  transition: content-visibility 0s 180ms allow-discrete;
+  transition: content-visibility 0s 350ms allow-discrete;
 }
 
 @supports not (content-visibility: hidden) {
@@ -1110,6 +1110,30 @@ select.zone-control { width: 150px; }
 .data-table tbody tr:hover { background: var(--ink-3); }
 .data-table .ant-pagination { margin: 14px; justify-content: flex-end; }
 
+.batch-grid > div { min-width: 0; }
+.result-page table { table-layout: fixed; min-width: 865px; }
+.result-page th:first-child { width: 17%; }
+.result-page th:nth-child(4) { width: 21%; }
+.result-page th:nth-child(7) { width: 18%; }
+.result-page th:nth-child(2), .result-page th:last-child { width: 7%; }
+.result-page td { white-space: normal; overflow-wrap: anywhere; }
+.result-page { margin: 0; padding: 0; border: 0; min-width: 0; }
+.setting-badge, .batch-status {
+  display: inline-block;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-radius: 5px;
+  color: var(--t2);
+  background: var(--ink-1);
+  font: 12px/18px var(--f-body);
+}
+.setting-badge[data-color="success"],
+.batch-status:is([data-color="success"], [data-color="green"]) { color: var(--green); }
+.batch-status:is([data-color="error"], [data-color="red"]) { color: var(--red); }
+.setting-badge[data-color="warning"], .batch-status[data-color="warning"] { color: var(--amber); }
+.setting-badge:is([data-color="processing"], [data-color="blue"]),
+.batch-status[data-color="blue"] { color: var(--acc-2); }
+
 .task-rail {
   display: flex;
   flex-direction: column;
@@ -1273,6 +1297,63 @@ select.zone-control { width: 150px; }
   gap: 14px;
   max-width: 860px;
 }
+
+.setting-switch {
+  margin-left: auto;
+  position: relative;
+  min-width: 52px;
+  padding: 0 6px 0 22px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--t3);
+  color: white;
+  cursor: pointer;
+  font: 11px/22px var(--f-body);
+}
+.setting-switch::before {
+  content: '';
+  position: absolute;
+  inset: 2px auto auto 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: white;
+}
+.setting-switch[aria-checked="true"] { padding: 0 22px 0 6px; background: var(--acc); }
+.setting-switch[aria-checked="true"]::before { left: auto; right: 2px; }
+.setting-switch:disabled { opacity: .6; cursor: wait; }
+
+.setting-notice {
+  padding: 12px 14px;
+  border-left: 3px solid currentColor;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  color: var(--acc-2);
+  line-height: 1.7;
+}
+.setting-notice[data-level="warning"] { color: var(--amber); }
+.setting-notice[data-level="error"] { color: var(--red); }
+.setting-notice div { color: var(--t2); }
+.setting-password {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+}
+.setting-password:focus-within { border-color: var(--acc); }
+.setting-password input, .setting-password button {
+  border: 0;
+  background: transparent;
+  color: var(--t1);
+  font: inherit;
+  height: 32px;
+}
+.setting-password input { flex: 1; min-width: 0; outline: none; }
+.setting-password button { cursor: pointer; color: var(--acc-2); }
+.network-actions .zone-control { height: 32px; padding-inline: 12px; }
+.network-actions .zone-control.primary { background: var(--acc); color: var(--ink-0); }
 
 .network-settings {
   display: flex;

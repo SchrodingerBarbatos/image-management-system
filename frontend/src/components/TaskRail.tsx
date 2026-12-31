@@ -96,7 +96,7 @@ export interface TaskRailProps {
   onRefresh?: () => void;
 }
 
-export const TaskRail: React.FC<TaskRailProps> = ({ tasks, onSelectTask, onDeleteTask, selectedTaskId, typeLabel, onRefresh }) => {
+export const TaskRail: React.FC<TaskRailProps> = React.memo<TaskRailProps>(({ tasks, onSelectTask, onDeleteTask, selectedTaskId, typeLabel, onRefresh }) => {
   const { message } = App.useApp();
 
   const handleCancel = async (taskId: number, e: React.MouseEvent) => {
@@ -156,4 +156,4 @@ export const TaskRail: React.FC<TaskRailProps> = ({ tasks, onSelectTask, onDelet
       })}
     </div>
   );
-};
+});

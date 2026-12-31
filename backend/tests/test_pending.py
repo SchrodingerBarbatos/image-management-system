@@ -255,3 +255,58 @@ def test_pending_pagination_and_scoped_version_updates(client, sess, monkeypatch
     monkeypatch.setattr(routes.pending, 'update_versions_for_barcode', updated.append)
     response = client.post('/api/pending/confirm', json=[{'id': i, 'image_type': 'main'} for i in ids])
     assert response.get_json()['confirmed'] == 2 and updated == ['A']
+
+
+def test_pending_short_pages_skip_count_and_keep_totals(client, sess, monkeypatch):
+    import routes.pending as pending
+
+    _make_root(sess)
+    _make_root(sess, 2, '/disabled', False)
+    _make_image(sess, 'hidden', scan_root_id=2)
+    _make_image(sess, 'done', confirmed=True)
+    count = pending._pending_count
+    calls = []
+
+    def tracked_count():
+        calls.append(1)
+        return count()
+
+    monkeypatch.setattr(pending, '_pending_count', tracked_count)
+    url = '/api/pending?page_size=2&page='
+    assert client.get(url + '1').get_json()['total'] == 0
+    assert not calls
+    for barcode in ['C', 'A', 'B']:
+        _make_image(sess, barcode)
+    for page, expected in [(2, ['C']), (1, ['A', 'B']), (3, [])]:
+        result = client.get(url + str(page)).get_json()
+        assert result['total'] == 3
+        assert [x['barcode'] for x in result['items']] == expected
+        if page == 2:
+            assert not calls
+    assert len(calls) == 2
+
+
+def test_pending_index_upgrades_existing_db_and_serves_both_queries(engine, client, sess):
+    from models import pending_queue_index
+
+    _make_root(sess)
+    image_id = _make_image(sess, 'A').id
+    sess.remove()
+    pending_queue_index.drop(engine)
+    for _ in range(2):
+        pending_queue_index.create(engine, checkfirst=True)
+    queries = []
+
+    @event.listens_for(engine, 'before_cursor_execute')
+    def capture(conn, cursor, statement, parameters, context, many):
+        if statement.startswith('SELECT'):
+            queries.append((statement, parameters))
+
+    assert client.get('/api/pending/count').get_json()['count'] == 1
+    assert client.get('/api/pending?page=1').get_json()['items'][0]['id'] == image_id
+    assert len(queries) == 2
+    for sql, params in queries:
+        plan = sess.connection().exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params)
+        details = ' '.join(row[3] for row in plan)
+        assert pending_queue_index.name in details
+        assert 'TEMP B-TREE' not in details

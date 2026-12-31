@@ -9,7 +9,7 @@ except ImportError:
     tkinter = None
 from flask import Flask, send_from_directory
 from flask_cors import CORS
-from models import Base, engine, session
+from models import Base, engine, pending_queue_index, session
 
 IS_PACKAGED = getattr(sys, 'frozen', False)
 
@@ -226,6 +226,7 @@ with engine.connect() as conn:
     '''))
     conn.commit()
     # Create performance indexes if not exist
+    pending_queue_index.create(conn, checkfirst=True)
     conn.execute(text('CREATE INDEX IF NOT EXISTS idx_status_barcode_type ON image (status, barcode, image_type)'))
     conn.execute(text('CREATE INDEX IF NOT EXISTS idx_barcode_type_ctime ON image (barcode, image_type, folder_mtime)'))
     conn.execute(text('CREATE INDEX IF NOT EXISTS idx_scanroot_status ON image (scan_root_id, status)'))
